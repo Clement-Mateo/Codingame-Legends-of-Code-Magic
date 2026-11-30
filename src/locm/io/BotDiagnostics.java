@@ -1,0 +1,186 @@
+package locm.io;
+
+import java.util.List;
+import java.util.StringJoiner;
+import locm.combat.evaluation.CombatScore;
+import locm.combat.rules.HealthRules;
+import locm.combat.rules.LegalActionGenerator;
+import locm.combat.search.BattleDecision;
+import locm.combat.search.CounterCheck;
+import locm.combat.search.CombatPlanner;
+import locm.combat.search.PlanAssessment;
+import locm.combat.search.ScenarioResult;
+import locm.combat.search.SearchLine;
+import locm.draft.DraftChoice;
+import locm.draft.DraftScore;
+import locm.model.Ability;
+import locm.model.CardDefinition;
+import locm.model.CreatureState;
+import locm.model.GameState;
+import locm.model.PlayerState;
+
+/** Diagnostics courts sur stderr : stdout reste réservé au protocole du jeu. */
+public final class BotDiagnostics {
+    private static final int MAX_REJECTED_LINES = 3;
+    private final ActionFormatter formatter = new ActionFormatter();
+    private final LegalActionGenerator legal = new LegalActionGenerator();
+    private final HealthRules healthRules = new HealthRules();
+
+    public void draft(int pick, List<CardDefinition> offer, DraftChoice choice) {
+        StringBuilder message = new StringBuilder("[draft ").append(pick).append("] ");
+        for (int i = 0; i < offer.size(); i++) {
+            CardDefinition card = offer.get(i);
+            DraftScore score = choice.scores().get(i);
+            if (i != 0) {
+                message.append(" | ");
+            }
+            message.append(i == choice.index() ? "*" : "").append(i).append(" #").append(card.number())
+                    .append(' ').append(card.type()).append('/').append(card.cost())
+                    .append(" total=").append(round(score.total())).append(" [base=").append(round(score.base()))
+                    .append(" cap=").append(round(score.abilities())).append(" courbe=").append(round(score.curve()))
+                    .append(" deck=").append(round(score.balance())).append(" souplesse=")
+                    .append(round(score.flexibility())).append(']');
+        }
+        System.err.println(message);
+    }
+
+    public void battle(GameState state, BattleDecision decision, String commands) {
+        GameState after = decision.chosen().plan().end();
+        System.err.println("[combat " + (state.ply() / 2 + 1) + "] profondeur=" + decision.depth()
+                + "/" + CombatPlanner.MAX_DEPTH + " états=" + decision.nodes() + " temps="
+                + decision.elapsedMillis() + "ms" + (decision.cutoff().isEmpty() ? "" : " arrêt=" + decision.cutoff())
+                + " tours tronqués=" + decision.truncatedTurns()
+                + " finalistes=" + decision.comparisons().size()
+                + " famille=" + decision.chosen().plan().family()
+                + " mana=" + state.ally().mana + " PV=" + state.ally().health + "/" + state.enemy().health
+                + " plateau=" + state.ally().board.size() + "/" + state.enemy().board.size()
+                + " → " + after.ally().board.size() + "/" + after.enemy().board.size()
+                + " PV simulés=" + after.ally().health + "/" + after.enemy().health
+                + " " + score(decision.chosen().score()) + " | " + commands);
+        // État compact avant la première action. Les identifiants du plateau, le mana et la
+        // pioche suffisent pour reconstruire les échanges et la fatigue sans la graine du match.
+        System.err.println("[entrée] nous " + resources(state.ally()) + " main=" + hand(state.ally())
+                + " plateau=" + board(state.ally()) + " | adversaire " + resources(state.enemy())
+                + " main=" + state.enemy().handSize() + " plateau=" + board(state.enemy()));
+        if (after.winner() == 0) {
+            System.err.println("[combat] Coup fatal vérifié sur les cartes visibles.");
+        } else if (after.winner() < 0 && healthRules.healthAfterDraw(after.enemy(), after.ply() + 1) == 0) {
+            System.err.println("[combat] Victoire par fatigue prévue avant la première action adverse.");
+        } else if (after.winner() < 0 && !legal.hasGuard(after.enemy())) {
+            // Ces dégâts étaient encore disponibles à la fin du plan. Les afficher permet de
+            // vérifier si la réponse projetée justifiait vraiment de laisser une attaque de côté.
+            int unusedDamage = 0;
+            for (CreatureState creature : after.ally().board) {
+                if (creature.ready()) {
+                    unusedDamage += creature.attack();
+                }
+            }
+            if (unusedDamage > 0) {
+                System.err.println("[combat] Dégâts directs laissés disponibles : " + unusedDamage);
+            }
+        }
+
+        // Montrer une ligne par hypothèse suffit pour identifier la menace qui a orienté le plan.
+        // Les identifiants négatifs autres que -1 sont réservés aux cartes hypothétiques.
+        for (ScenarioResult scenario : decision.chosen().scenarios()) {
+            StringBuilder message = new StringBuilder("[projection ").append(scenario.scenario().label()).append("] ");
+            if (!scenario.scenario().enemyHand().isEmpty()) {
+                message.append("main hypothétique=").append(guessedHand(scenario.scenario().enemyHand())).append(" | ");
+            }
+            GameState previous = scenario.line().turn().end();
+            for (SearchLine line = scenario.line().continuation(); line != null; line = line.continuation()) {
+                GameState end = line.turn().end();
+                var cards = scenario.scenario().drawsForNext(previous);
+                int drawn = previous.defender().deck - end.actor().deck;
+                if (drawn > 0 && !cards.isEmpty()) {
+                    message.append("pioche=").append(guessedCards(cards, Math.min(drawn, cards.size()),
+                            -1000 - end.ply() * 16)).append(' ');
+                }
+                message.append(end.active() == 0 ? "nous " : "adversaire ")
+                        .append(formatter.battle(line.turn().actions())).append(" PV=")
+                        .append(end.ally().health).append('/').append(end.enemy().health).append(" | ");
+                previous = end;
+            }
+            message.append(score(scenario.line().score()));
+            System.err.println(message);
+        }
+        for (CounterCheck counter : decision.chosen().counters()) {
+            System.err.println("[contre-jeu " + counter.scenario() + "] PV après réponse="
+                    + counter.reply().end().ally().health + "/" + counter.reply().end().enemy().health
+                    + " | " + formatter.battle(counter.reply().actions()));
+        }
+        // Un concurrent permet de comprendre pourquoi deux lignes proches ont été départagées.
+        // En mode détaillé, on affiche tous les concurrents retenus par la recherche.
+        int count = Math.min(MAX_REJECTED_LINES + 1, decision.comparisons().size());
+        for (int i = 1; i < count; i++) {
+            PlanAssessment alternative = decision.comparisons().get(i);
+            System.err.println("[option rejetée] " + alternative.plan().family()
+                    + " " + score(alternative.score()) + " | " + formatter.battle(alternative.plan().actions())
+                    + " | plateau après riposte visible=" + alternative.visibleReply().board()
+                    + firstLossReason(alternative));
+        }
+    }
+
+    private String firstLossReason(PlanAssessment plan) {
+        if (!plan.firstReplyLethal()) {
+            return "";
+        }
+        for (CounterCheck counter : plan.counters()) {
+            if (counter.reply().score().outcome() < 0) {
+                return " | létal dès la riposte (" + counter.scenario() + ") "
+                        + formatter.battle(counter.reply().actions());
+            }
+        }
+        for (ScenarioResult scenario : plan.scenarios()) {
+            SearchLine reply = scenario.line().continuation();
+            if (reply != null && reply.turn().score().outcome() < 0) {
+                return " | létal dès la riposte (" + scenario.scenario().label() + ") "
+                        + formatter.battle(reply.turn().actions());
+            }
+        }
+        return " | létal constaté à la première riposte";
+    }
+
+    private String resources(PlayerState side) {
+        return "PV=" + side.health + " mana=" + side.mana + "/" + side.maxMana
+                + " deck=" + side.deck + " rune=" + side.rune + " pioche=" + side.nextDraw;
+    }
+
+    private String hand(PlayerState side) {
+        StringJoiner summary = new StringJoiner(",", "[", "]");
+        for (var instance : side.hand) {
+            var card = instance.definition();
+            summary.add(instance.id() + ":#" + card.number() + "/" + card.cost());
+        }
+        return summary.toString();
+    }
+
+    private String board(PlayerState side) {
+        StringJoiner summary = new StringJoiner(",", "[", "]");
+        for (var card : side.board) {
+            summary.add(card.id() + ":" + card.attack() + "/" + card.defense() + Ability.format(card.abilities()));
+        }
+        return summary.toString();
+    }
+
+    private String guessedHand(List<CardDefinition> cards) {
+        return guessedCards(cards, cards.size(), -100);
+    }
+
+    private String guessedCards(List<CardDefinition> cards, int count, int firstId) {
+        StringJoiner summary = new StringJoiner(",", "[", "]");
+        for (int i = 0; i < count; i++) {
+            summary.add((firstId - i) + ":#" + cards.get(i).number());
+        }
+        return summary.toString();
+    }
+
+    private String score(CombatScore score) {
+        return "issue=" + score.outcome() + " priorité_fin=" + score.endPriority() + " sécurité=" + score.safety()
+                + " plateau=" + score.board() + " pression+ressources=" + score.pressure();
+    }
+
+    private double round(double value) {
+        return Math.round(value * 10) / 10.0;
+    }
+}
