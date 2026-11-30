@@ -17,16 +17,24 @@ import locm.model.GameState;
 
 /** Cherche un KO pendant ce tour avec un budget distinct de l'évaluation des plateaux. */
 final class TacticalLethal {
+    enum Status { FOUND, IMPOSSIBLE, INCONCLUSIVE }
+
+    record Result(Status status, TurnPlan plan) {}
     private final LegalActionGenerator legal = new LegalActionGenerator();
     private final ActionSimulator simulator = new ActionSimulator();
     private final PositionEvaluator evaluator = new PositionEvaluator();
 
-    TurnPlan find(GameState start, SearchBudget budget, int allowance) {
+    Result find(GameState start, SearchBudget budget, int allowance) {
         if (start.winner() >= 0 || upperDamage(start) < start.defender().health) {
-            return null;
+            return new Result(Status.IMPOSSIBLE, null);
         }
         int limit = budget.nodes() + allowance;
-        return explore(start, new ArrayList<>(), new HashSet<>(), budget, limit);
+        TurnPlan plan = explore(start, new ArrayList<>(), new HashSet<>(), budget, limit);
+        if (plan != null) {
+            return new Result(Status.FOUND, plan);
+        }
+        Status status = budget.expired() || budget.nodes() >= limit ? Status.INCONCLUSIVE : Status.IMPOSSIBLE;
+        return new Result(status, null);
     }
 
     private TurnPlan explore(GameState state, List<Action> path, Set<PositionKey> seen,
@@ -97,6 +105,12 @@ final class TacticalLethal {
                 return 30 + attacker.attack();
             }
             CreatureState target = state.defender().creature(action.target());
+            if (target.has(Ability.GUARD) && target.has(Ability.WARD) && attacker.attack() > 0) {
+                return 48 - Math.min(16, attacker.attack()) - (attacker.has(Ability.LETHAL) ? 8 : 0);
+            }
+            if (target.has(Ability.GUARD) && attacker.has(Ability.LETHAL) && attacker.attack() > 0) {
+                return 48 + (attacker.has(Ability.BREAKTHROUGH) ? attacker.attack() : -Math.min(4, attacker.attack() - 1));
+            }
             return (target.has(Ability.GUARD) ? 25 : 0)
                     + (attacker.has(Ability.LETHAL) ? 4 : 0) + attacker.attack();
         }

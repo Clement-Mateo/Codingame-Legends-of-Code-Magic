@@ -15,6 +15,9 @@ import locm.io.TurnParser;
 
 /** Point d'entrée. L'état du draft dure toute la partie, et chaque tour de combat repart de l'entrée réelle. */
 public final class Player {
+    private static final int FIRST_TURN_MILLIS = 850;
+    private static final int TURN_MILLIS = 90;
+
     public static void main(String[] args) throws IOException {
         TurnInput input = new TurnInput();
         TurnParser parser = new TurnParser();
@@ -28,7 +31,8 @@ public final class Player {
             long start = System.nanoTime();
             ParsedTurn turn = parser.read(input);
             if (turn.isDraft()) {
-                DraftChoice choice = draft.choose(turn.offer(), deck);
+                int milliseconds = deck.picks() == 0 ? FIRST_TURN_MILLIS : TURN_MILLIS;
+                DraftChoice choice = draft.choose(turn.offer(), deck, start + milliseconds * 1_000_000L);
                 System.out.println("PICK " + choice.index());
                 diagnostics.draft(deck.picks(), turn.offer(), choice);
                 continue;
@@ -38,7 +42,7 @@ public final class Player {
             // absorber le démarrage de la JVM. Ensuite, on garde une marge sous les 100 ms.
             // La main visible et les cartes jouées alimentent les hypothèses de pioche et de main adverse.
             deck.observe(turn.battle().ally().hand, turn.enemyPlayed());
-            int milliseconds = turn.battle().ply() < 2 ? 350 : 48;
+            int milliseconds = turn.battle().ply() < 2 ? FIRST_TURN_MILLIS : TURN_MILLIS;
             SearchBudget budget = new SearchBudget(start, milliseconds);
             BattleDecision decision = combat.choose(turn.battle(), deck, budget);
             String commands = formatter.battle(decision.chosen().plan().actions());

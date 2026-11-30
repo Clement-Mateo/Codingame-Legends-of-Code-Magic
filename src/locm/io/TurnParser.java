@@ -65,10 +65,8 @@ public final class TurnParser {
                 ally.hand.add(new CardInstance(id, card));
             } else {
                 PlayerState owner = location == 1 ? ally : enemy;
-                // Les statistiques du plateau sont courantes. Le draft conserve la défense imprimée.
-                int printedDefense = draftCards.getOrDefault(number, card).defense();
                 owner.addCreature(new CreatureState(id, card.attack(), card.defense(), card.abilities(),
-                        false, false, card.cost(), printedDefense));
+                        false, false, card.cost()));
             }
         }
         if (draft) {

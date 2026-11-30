@@ -4,6 +4,7 @@ package locm.combat.search;
 public final class SearchBudget {
     private final long start;
     private final long deadline;
+    private long phaseDeadline = Long.MAX_VALUE;
     private int nodes;
     private int truncatedTurns;
     private String cutoff;
@@ -14,14 +15,26 @@ public final class SearchBudget {
     }
 
     public boolean expired() {
+        long now = System.nanoTime();
         if (cutoff == null) {
             if (nodes >= 9_000) {
                 cutoff = "plafond d'états";
-            } else if (System.nanoTime() >= deadline) {
+            } else if (now >= deadline) {
                 cutoff = "chrono";
             }
         }
-        return cutoff != null;
+        return cutoff != null || now >= phaseDeadline;
+    }
+
+    long splitPhase(int remainingShares) {
+        long previous = phaseDeadline;
+        long now = System.nanoTime();
+        phaseDeadline = now + Math.max(0, Math.min(deadline, previous) - now) / remainingShares;
+        return previous;
+    }
+
+    void restorePhase(long previous) {
+        phaseDeadline = previous;
     }
 
     public String cutoff() {

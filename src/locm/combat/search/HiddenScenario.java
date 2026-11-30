@@ -10,6 +10,9 @@ import locm.model.PlayerState;
 public record HiddenScenario(String label, List<CardDefinition> enemyHand, List<CardDefinition> allyDeck,
                              List<CardDefinition> enemyDeck, int initialAllyDeck, int initialEnemyDeck) {
     public GameState prepare(GameState root) {
+        if (enemyHand.isEmpty()) {
+            return root;
+        }
         GameState copy = root.copy();
         PlayerState enemy = copy.enemy();
         // Remplacer des emplacements inconnus par des exemplaires hypothétiques sans augmenter la taille de la main.

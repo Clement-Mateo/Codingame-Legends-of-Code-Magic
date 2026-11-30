@@ -31,7 +31,7 @@ public final class ActionSimulator {
         int enemyHealthChange = card.enemyHealth();
         if (action.type() == ActionType.SUMMON) {
             actor.addCreature(new CreatureState(instance.id(), card.attack(), card.defense(),
-                    card.abilities(), true, false, card.cost(), card.defense()));
+                    card.abilities(), true, false, card.cost()));
         } else {
             if (action.target() != Action.HERO) {
                 items.applyToCreature(after, card, action.target());

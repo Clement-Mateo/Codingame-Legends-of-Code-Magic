@@ -20,7 +20,7 @@ public final class LegalActionGenerator {
         }
         PlayerState actor = state.actor();
         PlayerState defender = state.defender();
-        boolean guarded = hasGuard(defender);
+        boolean guarded = defender.hasGuard();
 
         // Les gardes limitent les attaques. Les objets rouges et bleus gardent leurs cibles normales.
         for (CreatureState creature : actor.board) {
@@ -58,12 +58,4 @@ public final class LegalActionGenerator {
         return actions;
     }
 
-    public boolean hasGuard(PlayerState player) {
-        for (CreatureState creature : player.board) {
-            if (creature.has(Ability.GUARD)) {
-                return true;
-            }
-        }
-        return false;
-    }
 }

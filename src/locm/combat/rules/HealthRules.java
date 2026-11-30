@@ -15,27 +15,23 @@ public final class HealthRules {
         }
     }
 
-    /** Une tentative de pioche à vide fixe les PV au seuil de rune et abaisse le seuil suivant. */
-    public void fatigue(PlayerState player) {
-        player.health = player.rune;
-        player.rune = Math.max(0, player.rune - 5);
-    }
+    public record DrawResult(int cardsDrawn, int health, int nextRune) {}
 
-    public boolean deckExhausted(PlayerState player, int ply) {
-        return player.deck == 0 || ply / 2 >= FATIGUE_TURN;
-    }
-
-    /** Calcule les PV après la pioche sans remplir la main ni modifier l'état de recherche. */
-    public int healthAfterDraw(PlayerState player, int ply) {
-        int cardsInDeck = deckExhausted(player, ply) ? 0 : player.deck;
+    public DrawResult resolveDraw(PlayerState player, int ply) {
+        int cardsInDeck = ply / 2 >= FATIGUE_TURN ? 0 : player.deck;
         int freeSlots = PlayerState.HAND_LIMIT - player.handSize();
-
+        int drawn = Math.min(player.nextDraw, Math.min(cardsInDeck, freeSlots));
         // L'arbitre vérifie le deck avant la place en main. Si la dernière carte rentre
         // exactement, la tentative suivante déclenche quand même la fatigue.
         if (cardsInDeck > freeSlots || player.nextDraw <= cardsInDeck) {
-            return player.health;
+            return new DrawResult(drawn, player.health, player.rune);
         }
         int missedDraws = player.nextDraw - cardsInDeck;
-        return Math.max(0, player.rune - (missedDraws - 1) * 5);
+        return new DrawResult(drawn, Math.max(0, player.rune - (missedDraws - 1) * 5),
+                Math.max(0, player.rune - missedDraws * 5));
+    }
+
+    public int healthAfterDraw(PlayerState player, int ply) {
+        return resolveDraw(player, ply).health();
     }
 }

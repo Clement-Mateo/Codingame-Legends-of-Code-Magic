@@ -4,9 +4,7 @@ import java.util.List;
 import java.util.StringJoiner;
 import locm.combat.evaluation.CombatScore;
 import locm.combat.rules.HealthRules;
-import locm.combat.rules.LegalActionGenerator;
 import locm.combat.search.BattleDecision;
-import locm.combat.search.CounterCheck;
 import locm.combat.search.CombatPlanner;
 import locm.combat.search.PlanAssessment;
 import locm.combat.search.ScenarioResult;
@@ -23,12 +21,11 @@ import locm.model.PlayerState;
 public final class BotDiagnostics {
     private static final int MAX_REJECTED_LINES = 3;
     private final ActionFormatter formatter = new ActionFormatter();
-    private final LegalActionGenerator legal = new LegalActionGenerator();
     private final HealthRules healthRules = new HealthRules();
 
     public void draft(int pick, List<CardDefinition> offer, DraftChoice choice) {
         StringBuilder message = new StringBuilder("[draft ").append(pick).append("] ");
-        for (int i = 0; i < offer.size(); i++) {
+        for (int i = 0; i < choice.scores().size(); i++) {
             CardDefinition card = offer.get(i);
             DraftScore score = choice.scores().get(i);
             if (i != 0) {
@@ -40,6 +37,9 @@ public final class BotDiagnostics {
                     .append(" cap=").append(round(score.abilities())).append(" courbe=").append(round(score.curve()))
                     .append(" deck=").append(round(score.balance())).append(" souplesse=")
                     .append(round(score.flexibility())).append(']');
+        }
+        if (choice.scores().size() < offer.size()) {
+            message.append(" | chrono");
         }
         System.err.println(message);
     }
@@ -66,7 +66,7 @@ public final class BotDiagnostics {
             System.err.println("[combat] Coup fatal vérifié sur les cartes visibles.");
         } else if (after.winner() < 0 && healthRules.healthAfterDraw(after.enemy(), after.ply() + 1) == 0) {
             System.err.println("[combat] Victoire par fatigue prévue avant la première action adverse.");
-        } else if (after.winner() < 0 && !legal.hasGuard(after.enemy())) {
+        } else if (after.winner() < 0 && !after.enemy().hasGuard()) {
             // Ces dégâts étaient encore disponibles à la fin du plan. Les afficher permet de
             // vérifier si la réponse projetée justifiait vraiment de laisser une attaque de côté.
             int unusedDamage = 0;
@@ -104,13 +104,10 @@ public final class BotDiagnostics {
             message.append(score(scenario.line().score()));
             System.err.println(message);
         }
-        for (CounterCheck counter : decision.chosen().counters()) {
-            System.err.println("[contre-jeu " + counter.scenario() + "] PV après réponse="
-                    + counter.reply().end().ally().health + "/" + counter.reply().end().enemy().health
-                    + " | " + formatter.battle(counter.reply().actions()));
+        if (decision.chosen().lethalInconclusive()) {
+            System.err.println("[combat] Recherche de létal adverse visible incomplète.");
         }
         // Un concurrent permet de comprendre pourquoi deux lignes proches ont été départagées.
-        // En mode détaillé, on affiche tous les concurrents retenus par la recherche.
         int count = Math.min(MAX_REJECTED_LINES + 1, decision.comparisons().size());
         for (int i = 1; i < count; i++) {
             PlanAssessment alternative = decision.comparisons().get(i);
@@ -124,12 +121,6 @@ public final class BotDiagnostics {
     private String firstLossReason(PlanAssessment plan) {
         if (!plan.firstReplyLethal()) {
             return "";
-        }
-        for (CounterCheck counter : plan.counters()) {
-            if (counter.reply().score().outcome() < 0) {
-                return " | létal dès la riposte (" + counter.scenario() + ") "
-                        + formatter.battle(counter.reply().actions());
-            }
         }
         for (ScenarioResult scenario : plan.scenarios()) {
             SearchLine reply = scenario.line().continuation();

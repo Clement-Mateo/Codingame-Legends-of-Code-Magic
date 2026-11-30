@@ -59,6 +59,15 @@ public final class PlayerState {
         return hand.size() + hiddenHand;
     }
 
+    public boolean hasGuard() {
+        for (CreatureState creature : board) {
+            if (creature.has(Ability.GUARD)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public CardInstance card(int id) {
         for (CardInstance card : hand) {
             if (card.id() == id) {

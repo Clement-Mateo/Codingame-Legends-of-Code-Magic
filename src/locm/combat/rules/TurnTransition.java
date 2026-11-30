@@ -27,21 +27,17 @@ public final class TurnTransition {
 
         // Une pioche hypothétique occupe une place réelle. Les identifiants négatifs ne sont
         // utilisés que dans l'arbre simulé et sont distincts de la cible héros (-1).
-        int toDraw = starting.nextDraw;
+        var draw = healthRules.resolveDraw(starting, next.ply());
         starting.nextDraw = 1;
         starting.runeDraw = 0;
-        for (int i = 0; i < toDraw; i++) {
-            if (healthRules.deckExhausted(starting, next.ply())) {
-                healthRules.fatigue(starting);
-            } else if (starting.handSize() == PlayerState.HAND_LIMIT) {
-                break;
+        starting.deck -= draw.cardsDrawn();
+        starting.health = draw.health();
+        starting.rune = draw.nextRune();
+        for (int i = 0; i < draw.cardsDrawn(); i++) {
+            if (i < drawSample.size()) {
+                starting.hand.add(new CardInstance(-1000 - next.ply() * 16 - i, drawSample.get(i)));
             } else {
-                starting.deck--;
-                if (i < drawSample.size()) {
-                    starting.hand.add(new CardInstance(-1000 - next.ply() * 16 - i, drawSample.get(i)));
-                } else {
-                    starting.hiddenHand++;
-                }
+                starting.hiddenHand++;
             }
         }
         return next;

@@ -16,12 +16,14 @@ public final class DraftState {
     private final Map<Integer, CardDefinition> seenInHand = new HashMap<>();
     private final Map<Integer, Integer> enemyRevealed = new LinkedHashMap<>();
     private final int[] creatureCurve = new int[13];
+    private final int[] manaCurve = new int[13];
     private int creatures;
     private int removals;
 
     public void record(List<CardDefinition> offer, CardDefinition chosen) {
         offers.add(List.copyOf(offer));
         picks.add(chosen);
+        manaCurve[chosen.cost()]++;
         if (chosen.type() == CardType.CREATURE) {
             creatures++;
             creatureCurve[chosen.cost()]++;
@@ -46,16 +48,20 @@ public final class DraftState {
         return creatureCurve[cost];
     }
 
-    public int expensiveCreatures() {
+    public int cardsBetween(int minimum, int maximum) {
         int total = 0;
-        for (int cost = 7; cost < creatureCurve.length; cost++) {
-            total += creatureCurve[cost];
+        for (int cost = minimum; cost <= maximum; cost++) {
+            total += manaCurve[cost];
         }
         return total;
     }
 
     public List<List<CardDefinition>> offers() {
         return offers;
+    }
+
+    public List<CardDefinition> chosenCards() {
+        return List.copyOf(picks);
     }
 
     public Map<Integer, Integer> enemyRevealed() {

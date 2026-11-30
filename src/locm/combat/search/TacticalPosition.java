@@ -4,21 +4,18 @@ import java.util.Arrays;
 import locm.model.GameState;
 import locm.model.PlayerState;
 
-/** Clé des finalistes. Les copies interchangeables ne prennent qu'une place. */
-final class TacticalPosition {
-    static String of(GameState state) {
-        return side(state.ally()) + "/" + side(state.enemy());
+/** Clé de fin de tour, indépendante des identifiants et de l'ordre des actions. */
+record TacticalPosition(TacticalPosition.Side ally, TacticalPosition.Side enemy) {
+    static TacticalPosition of(GameState state) {
+        return new TacticalPosition(side(state.ally()), side(state.enemy()));
     }
 
-    private static String side(PlayerState side) {
-        // Cette clé sert après la décision de passer. L'adversaire voit les stats et les
-        // capacités, puis les attaques se réinitialisent à notre retour. Une permutation
-        // des états « a déjà attaqué » ne change donc plus le résultat de la séquence.
-        String[] creatures = new String[side.board.size()];
+    private static Side side(PlayerState side) {
+        CreatureKey[] creatures = new CreatureKey[side.board.size()];
         for (int i = 0; i < creatures.length; i++) {
             var creature = side.board.get(i);
-            creatures[i] = creature.attack() + "/" + creature.defense() + "/" + creature.abilities()
-                    + "/" + creature.cost() + "/" + creature.printedDefense();
+            creatures[i] = new CreatureKey(creature.attack(), creature.defense(), creature.abilities(),
+                    creature.cost());
         }
         int[] cards = new int[side.hand.size()];
         for (int i = 0; i < cards.length; i++) {
@@ -26,7 +23,32 @@ final class TacticalPosition {
         }
         Arrays.sort(creatures);
         Arrays.sort(cards);
-        return side.health + ":" + side.mana + ":" + side.rune + ":" + side.nextDraw
-                + ":" + side.runeDraw + ":" + Arrays.toString(creatures) + ":" + Arrays.toString(cards);
+        return new Side(side.health, side.mana, side.rune, side.nextDraw, side.runeDraw,
+                Arrays.asList(creatures), new Cards(cards));
+    }
+
+    record Side(int health, int mana, int rune, int nextDraw, int runeDraw,
+                java.util.List<CreatureKey> creatures, Cards cards) {}
+
+    record CreatureKey(int attack, int defense, int abilities, int cost) implements Comparable<CreatureKey> {
+        @Override
+        public int compareTo(CreatureKey other) {
+            int order = Integer.compare(attack, other.attack);
+            if (order == 0) order = Integer.compare(defense, other.defense);
+            if (order == 0) order = Integer.compare(abilities, other.abilities);
+            return order != 0 ? order : Integer.compare(cost, other.cost);
+        }
+    }
+
+    record Cards(int[] numbers) {
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Cards cards && Arrays.equals(numbers, cards.numbers);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(numbers);
+        }
     }
 }

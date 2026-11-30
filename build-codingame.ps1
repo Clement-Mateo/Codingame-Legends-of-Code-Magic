@@ -1,3 +1,5 @@
+param([switch]$Check)
+
 $ErrorActionPreference = 'Stop'
 
 # Seul le code de production entre dans le fichier soumis. Les tests vivent hors de src/locm.
@@ -44,12 +46,25 @@ if ($imports.Count -gt 0) {
 }
 $sections += $classes
 
-New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 $output = Join-Path $outputDirectory 'Player.java'
 $submission = (($sections -join "`n`n") + "`n").Replace("`r`n", "`n")
+# Shorten indentation in the generated submission to stay within the size limit.
+$submission = [regex]::Replace($submission, '(?m)^ {4,}', {
+    param($indent)
+    ' ' * ($indent.Length - 3 * [Math]::Floor($indent.Length / 4))
+})
 $bytes = [Text.Encoding]::UTF8.GetByteCount($submission)
 if ($submission.Length -gt $submissionLimit -or $bytes -gt $submissionLimit) {
     throw "Le fichier CodinGame dépasse la limite de $submissionLimit caractères ($($submission.Length) caractères, $bytes octets)."
 }
+if ($Check) {
+    if (!(Test-Path -LiteralPath $output -PathType Leaf) -or
+        [IO.File]::ReadAllText($output).Replace("`r`n", "`n") -cne $submission) {
+        throw 'codingame/Player.java est absent ou obsolète. Relancer build-codingame.ps1.'
+    }
+    Write-Output 'Export CodinGame synchronisé.'
+    return
+}
+New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 [IO.File]::WriteAllText($output, $submission)
 Write-Output $output
