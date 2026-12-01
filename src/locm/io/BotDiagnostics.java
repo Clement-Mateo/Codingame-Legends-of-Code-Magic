@@ -44,13 +44,21 @@ public final class BotDiagnostics {
         System.err.println(message);
     }
 
-    public void battle(GameState state, BattleDecision decision, String commands) {
+    public void battle(GameState state, BattleDecision decision, String commands, long responseMicros) {
         GameState after = decision.chosen().plan().end();
+        var cuts = decision.truncations();
+        long checked = decision.comparisons().stream().filter(plan -> !plan.lethalInconclusive()).count();
         System.err.println("[combat " + (state.ply() / 2 + 1) + "] profondeur=" + decision.depth()
                 + "/" + CombatPlanner.MAX_DEPTH + " états=" + decision.nodes() + " temps="
                 + decision.elapsedMillis() + "ms" + (decision.cutoff().isEmpty() ? "" : " arrêt=" + decision.cutoff())
                 + " tours tronqués=" + decision.truncatedTurns()
+                + " [quota_local=" + cuts.localQuota() + " phase=" + cuts.phaseDeadline()
+                + " chrono_global=" + cuts.globalTime() + " quota_global=" + cuts.globalQuota() + "]"
+                + " envoi=" + responseMicros + "us"
+                + " letal_visible_verifie=" + checked + "/" + decision.comparisons().size()
+                + (decision.hiddenComparison().isEmpty() ? "" : " main_cachee=" + decision.hiddenComparison())
                 + " finalistes=" + decision.comparisons().size()
+                + " profondeur3=" + decision.comparisons().stream().filter(plan -> plan.depth() == 3).count()
                 + " famille=" + decision.chosen().plan().family()
                 + " mana=" + state.ally().mana + " PV=" + state.ally().health + "/" + state.enemy().health
                 + " plateau=" + state.ally().board.size() + "/" + state.enemy().board.size()
@@ -62,9 +70,7 @@ public final class BotDiagnostics {
         System.err.println("[entrée] nous " + resources(state.ally()) + " main=" + hand(state.ally())
                 + " plateau=" + board(state.ally()) + " | adversaire " + resources(state.enemy())
                 + " main=" + state.enemy().handSize() + " plateau=" + board(state.enemy()));
-        if (after.winner() == 0) {
-            System.err.println("[combat] Coup fatal vérifié sur les cartes visibles.");
-        } else if (after.winner() < 0 && healthRules.healthAfterDraw(after.enemy(), after.ply() + 1) == 0) {
+        if (after.winner() < 0 && healthRules.healthAfterDraw(after.enemy(), after.ply() + 1) == 0) {
             System.err.println("[combat] Victoire par fatigue prévue avant la première action adverse.");
         } else if (after.winner() < 0 && !after.enemy().hasGuard()) {
             // Ces dégâts étaient encore disponibles à la fin du plan. Les afficher permet de
@@ -80,10 +86,38 @@ public final class BotDiagnostics {
             }
         }
 
+        int count = Math.min(MAX_REJECTED_LINES + 1, decision.comparisons().size());
+        for (int i = 0; i < count; i++) {
+            describeAssessment(i + 1, decision.comparisons().get(i),
+                    decision.hiddenComparison().startsWith("comparee"));
+        }
+    }
+
+    private void describeAssessment(int rank, PlanAssessment assessment, boolean hiddenRanking) {
+        StringBuilder detail = new StringBuilder("[score ").append(rank).append("] profondeur=")
+                .append(assessment.depth()).append(" letal_visible=")
+                .append(assessment.firstReplyLethal() ? "trouve"
+                        : assessment.lethalInconclusive() ? "incomplet" : "ecarte")
+                .append(" classement=").append(assessment.scenarios().size() > 1 ? "ajuste"
+                        : hiddenRanking ? "hors_selection" : "visible")
+                .append(" plateau_fin_du_coup=").append(assessment.plan().score().board());
+        if (!assessment.scenarios().isEmpty()) {
+            detail.append(" pv_apres_attaques_plateau=").append(assessment.faceHealth())
+                    .append(" securite=").append(assessment.score().safety())
+                    .append(" plateau_riposte=").append(assessment.visibleReply().board())
+                    .append(" plateau_projection=").append(assessment.scenarios().get(0).line().score().board())
+                    .append(" penalite=").append(assessment.boardPenalty())
+                    .append(" plateau_visible=").append(assessment.visibleBoard())
+                    .append(" ajustement_main_cachee=").append(assessment.score().board() - assessment.visibleBoard());
+        }
+        detail.append(" plateau_final=").append(assessment.score().board())
+                .append(" | ").append(assessment.plan().family())
+                .append(" ").append(formatter.battle(assessment.plan().actions()));
+        System.err.println(detail);
         // Montrer une ligne par hypothèse suffit pour identifier la menace qui a orienté le plan.
         // Les identifiants négatifs autres que -1 sont réservés aux cartes hypothétiques.
-        for (ScenarioResult scenario : decision.chosen().scenarios()) {
-            StringBuilder message = new StringBuilder("[projection ").append(scenario.scenario().label()).append("] ");
+        for (ScenarioResult scenario : assessment.scenarios()) {
+            StringBuilder message = new StringBuilder("[projection ").append(scenario.scenario().label()).append(" ").append(rank).append("] ");
             if (!scenario.scenario().enemyHand().isEmpty()) {
                 message.append("main hypothétique=").append(guessedHand(scenario.scenario().enemyHand())).append(" | ");
             }
@@ -104,32 +138,6 @@ public final class BotDiagnostics {
             message.append(score(scenario.line().score()));
             System.err.println(message);
         }
-        if (decision.chosen().lethalInconclusive()) {
-            System.err.println("[combat] Recherche de létal adverse visible incomplète.");
-        }
-        // Un concurrent permet de comprendre pourquoi deux lignes proches ont été départagées.
-        int count = Math.min(MAX_REJECTED_LINES + 1, decision.comparisons().size());
-        for (int i = 1; i < count; i++) {
-            PlanAssessment alternative = decision.comparisons().get(i);
-            System.err.println("[option rejetée] " + alternative.plan().family()
-                    + " " + score(alternative.score()) + " | " + formatter.battle(alternative.plan().actions())
-                    + " | plateau après riposte visible=" + alternative.visibleReply().board()
-                    + firstLossReason(alternative));
-        }
-    }
-
-    private String firstLossReason(PlanAssessment plan) {
-        if (!plan.firstReplyLethal()) {
-            return "";
-        }
-        for (ScenarioResult scenario : plan.scenarios()) {
-            SearchLine reply = scenario.line().continuation();
-            if (reply != null && reply.turn().score().outcome() < 0) {
-                return " | létal dès la riposte (" + scenario.scenario().label() + ") "
-                        + formatter.battle(reply.turn().actions());
-            }
-        }
-        return " | létal constaté à la première riposte";
     }
 
     private String resources(PlayerState side) {

@@ -37,6 +37,14 @@ $classes = foreach ($source in $sources) {
     # Les commentaires de fin de ligne et les chaînes Java restent intacts.
     $code = [regex]::Replace($code, '(?m)^[ \t]*//[^\r\n]*\r?\n', '')
     $code = [regex]::Replace($code, '(?m)^[ \t]*/\*(?:(?!\*/)[\s\S])*\*/[ \t]*\r?\n', '')
+    $code = [regex]::Replace($code, '(?m)^[ \t]*\r?\n', '')
+    $code = [regex]::Replace($code, '(?m)^ +', '')
+    # Compacter les espaces de l'export autour des separateurs, en preservant les litteraux.
+    $tokens = '(?m)"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|//[^\r\n]*|(?<separator>[,;])[ \t]+|[ \t]+(?<separator>[={])|(?<separator>[=])[ \t]+'
+    $code = [regex]::Replace($code, $tokens, {
+        param($match)
+        if ($match.Groups['separator'].Success) { $match.Groups['separator'].Value } else { $match.Value }
+    })
     [regex]::Replace($code, $publicTypePattern, '').Trim()
 }
 

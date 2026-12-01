@@ -11,6 +11,7 @@ import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,2654 +20,2869 @@ import java.util.Set;
 import java.util.StringJoiner;
 import java.util.StringTokenizer;
 
-final class Player {
- private static final int FIRST_TURN_MILLIS = 850;
- private static final int TURN_MILLIS = 90;
-
- public static void main(String[] args) throws IOException {
-  TurnInput input = new TurnInput();
-  TurnParser parser = new TurnParser();
-  DraftState deck = new DraftState();
-  DraftStrategy draft = new DraftStrategy();
-  CombatPlanner combat = new CombatPlanner();
-  ActionFormatter formatter = new ActionFormatter();
-  BotDiagnostics diagnostics = new BotDiagnostics();
-
-  while (input.startTurn()) {
-   long start = System.nanoTime();
-   ParsedTurn turn = parser.read(input);
-   if (turn.isDraft()) {
-    int milliseconds = deck.picks() == 0 ? FIRST_TURN_MILLIS : TURN_MILLIS;
-    DraftChoice choice = draft.choose(turn.offer(), deck, start + milliseconds * 1_000_000L);
-    System.out.println("PICK " + choice.index());
-    diagnostics.draft(deck.picks(), turn.offer(), choice);
-    continue;
-   }
-
-   deck.observe(turn.battle().ally().hand, turn.enemyPlayed());
-   int milliseconds = turn.battle().ply() < 2 ? FIRST_TURN_MILLIS : TURN_MILLIS;
-   SearchBudget budget = new SearchBudget(start, milliseconds);
-   BattleDecision decision = combat.choose(turn.battle(), deck, budget);
-   String commands = formatter.battle(decision.chosen().plan().actions());
-   System.out.println(commands);
-   diagnostics.battle(turn.battle(), decision, commands);
-  }
- }
+final class Player{
+private static final int FIRST_TURN_MILLIS= 850;
+private static final int TURN_MILLIS= 90;
+public static void main(String[] args) throws IOException{
+TurnInput input= new TurnInput();
+TurnParser parser= new TurnParser();
+DraftState deck= new DraftState();
+DraftStrategy draft= new DraftStrategy();
+CombatPlanner combat= new CombatPlanner();
+ActionFormatter formatter= new ActionFormatter();
+BotDiagnostics diagnostics= new BotDiagnostics();
+while (input.startTurn()){
+long start= System.nanoTime();
+ParsedTurn turn= parser.read(input);
+if (turn.isDraft()){
+int milliseconds= deck.picks()==0 ? FIRST_TURN_MILLIS : TURN_MILLIS;
+DraftChoice choice= draft.choose(turn.offer(),deck,start + milliseconds * 1_000_000L);
+System.out.println("PICK " + choice.index());
+diagnostics.draft(deck.picks(),turn.offer(),choice);
+continue;
+}
+deck.observe(turn.battle().ally().hand,turn.enemyPlayed());
+int milliseconds= turn.battle().ply() < 2 ? FIRST_TURN_MILLIS : TURN_MILLIS;
+SearchBudget budget= new SearchBudget(start,milliseconds);
+BattleDecision decision= combat.choose(turn.battle(),deck,budget);
+String commands= formatter.battle(decision.chosen().plan().actions());
+System.out.println(commands);
+System.out.flush();
+long responseMicros= (System.nanoTime() - start) / 1_000;
+diagnostics.battle(turn.battle(),decision,commands,responseMicros);
+}
+}
 }
 
-record Action(ActionType type, int source, int target) {
- public static final int HERO = -1;
-
- public static Action summon(int id) {
-  return new Action(ActionType.SUMMON, id, HERO);
- }
-
- public static Action use(int id, int target) {
-  return new Action(ActionType.USE, id, target);
- }
-
- public static Action attack(int id, int target) {
-  return new Action(ActionType.ATTACK, id, target);
- }
+record Action(ActionType type,int source,int target){
+public static final int HERO= -1;
+public static Action summon(int id){
+return new Action(ActionType.SUMMON,id,HERO);
+}
+public static Action use(int id,int target){
+return new Action(ActionType.USE,id,target);
+}
+public static Action attack(int id,int target){
+return new Action(ActionType.ATTACK,id,target);
+}
 }
 
-enum ActionType {
- SUMMON, USE, ATTACK
+enum ActionType{
+SUMMON,USE,ATTACK
 }
 
-record CombatScore(int outcome, int endPriority, int safety, int board, int pressure)
-  implements Comparable<CombatScore> {
- @Override
- public int compareTo(CombatScore other) {
-  int order = Integer.compare(outcome, other.outcome);
-  if (order != 0) {
-   return order;
-  }
-  if (outcome != 0) {
-   return Integer.compare(endPriority, other.endPriority);
-  }
-  order = Integer.compare(safety, other.safety);
-  if (order != 0) {
-   return order;
-  }
-  order = Integer.compare(board, other.board);
-  return order != 0 ? order : Integer.compare(pressure, other.pressure);
- }
+record CombatScore(int outcome,int endPriority,int safety,int board,int pressure)
+implements Comparable<CombatScore>{
+@Override
+public int compareTo(CombatScore other){
+int order= Integer.compare(outcome,other.outcome);
+if (order !=0){
+return order;
+}
+if (outcome !=0){
+return Integer.compare(endPriority,other.endPriority);
+}
+order= Integer.compare(safety,other.safety);
+if (order !=0){
+return order;
+}
+order= Integer.compare(board,other.board);
+return order !=0 ? order : Integer.compare(pressure,other.pressure);
+}
 }
 
-final class PositionEvaluator {
- private final ThreatEvaluator threats = new ThreatEvaluator();
- private final HealthRules healthRules = new HealthRules();
-
- public CombatScore evaluate(GameState state) {
-  int winner = state.winner();
-  if (winner >= 0) {
-   int outcome = winner == 0 ? 1 : -1;
-   return new CombatScore(outcome, -state.ply() * outcome, 0, 0, 0);
-  }
-
-  PlayerState ally = state.ally();
-  PlayerState enemy = state.enemy();
-  int nextPly = state.ply() + 1;
-  var nextDraw = healthRules.resolveDraw(state.defender(), nextPly);
-  int defenderHealthAfterDraw = nextDraw.health();
-  if (defenderHealthAfterDraw == 0) {
-   int outcome = state.active() == 0 ? 1 : -1;
-   return new CombatScore(outcome, -nextPly * outcome, 0, 0, 0);
-  }
-
-  int margin = ally.health - threats.totalAttack(enemy);
-  if (margin <= 3 && ally.hasGuard()) {
-   margin = ally.health - threats.nextAttack(enemy, ally);
-  }
-  int safety = margin <= 0 ? -2 : margin <= 3 ? -1 : 0;
-  if (state.active() == 1 && defenderHealthAfterDraw < ally.health) {
-   safety--;
-  }
-
-  int board = boardValue(ally, enemy, state.active() == 0, false)
-    - boardValue(enemy, ally, state.active() == 1, true)
-    + heldCardValue(ally) - heldCardValue(enemy);
-  int ownDraw = state.active() == 1 ? nextDraw.cardsDrawn()
-    : healthRules.resolveDraw(ally, nextPly + 1).cardsDrawn();
-  if (ally.handSize() < 6) {
-   board += 3 * Math.max(0, Math.min(ownDraw, ally.nextDraw - ally.runeDraw) - 1);
-  }
-  int projectedEnemyHealth = state.active() == 0 ? defenderHealthAfterDraw : enemy.health;
-  int ownCards = ally.handSize() + ownDraw;
-  int enemyCards = enemy.handSize() + Math.min(enemy.deck, enemy.nextDraw - enemy.runeDraw);
-  int runePenalty = 0;
-  if (enemy.runeDraw > 0 && enemy.handSize() < 2) {
-   int actualDraw = state.active() == 0 ? nextDraw.cardsDrawn()
-     : healthRules.resolveDraw(enemy, nextPly + 1).cardsDrawn();
-   int bonusDraw = Math.max(0, actualDraw - (enemy.nextDraw - enemy.runeDraw));
-   runePenalty = (2 - enemy.handSize()) * bonusDraw;
-  }
-  int pressure = (30 - projectedEnemyHealth) * 4 + Math.min(ally.health, 30) * 3
-    + 2 * ownCards - enemyCards - runePenalty;
-  return new CombatScore(0, 0, safety, board, pressure);
- }
-
- private int boardValue(PlayerState side, PlayerState opponent, boolean opponentActsFirst, boolean enemy) {
-  int value = 0;
-  int lightestHit = Integer.MAX_VALUE;
-  boolean guarded = opponent.hasGuard();
-  boolean lethalThreat = false;
-  boolean lightAttackTarget = false;
-  boolean protectedByGuard = side.hasGuard();
-  for (CreatureState threat : opponent.board) {
-   lethalThreat |= threat.attack() > 0 && threat.has(Ability.LETHAL);
-   lightAttackTarget |= (!guarded || threat.has(Ability.GUARD))
-     && (threat.has(Ability.WARD) || (threat.has(Ability.LETHAL) && threat.defense() == 1));
-   if (threat.attack() > 0) {
-    lightestHit = Math.min(lightestHit, threat.attack());
-   }
-  }
-  for (CreatureState creature : side.board) {
-   int attack = creature.attack();
-   int defense = creature.defense();
-   value += 4 + 4 * attack + 3 * defense;
-   if (attack == 0) {
-    value -= creature.has(Ability.GUARD) ? 2 : 3;
-   }
-   if (attack == 1 && lightAttackTarget) {
-    value += 2;
-   }
-   if (creature.has(Ability.GUARD)) {
-    value += threats.guardValue(creature, side, opponent);
-   }
-   if (creature.has(Ability.WARD)) {
-    value += wardValue(creature, side, opponent, lightestHit, opponentActsFirst, enemy);
-   }
-   if (attack > 0 && creature.has(Ability.LETHAL)) {
-    int extraDefense = 0;
-    for (CreatureState target : opponent.board) {
-     if ((!guarded || target.has(Ability.GUARD)) && !target.has(Ability.WARD)) {
-      extraDefense = Math.max(extraDefense, target.defense() - attack);
-     }
-    }
-    boolean exposedSummon = opponentActsFirst && creature.summoned() && !creature.attacked()
-      && threats.easyKnockout(creature, side, opponent, true);
-    value += exposedSummon ? -1 : 4 + Math.min(12, 2 * extraDefense);
-   }
-   value += threats.attackAbilityValue(creature, side, opponent, guarded, opponentActsFirst, enemy);
-   if (lethalThreat && creature.summoned() && !creature.has(Ability.CHARGE)
-     && !creature.has(Ability.WARD) && (creature.has(Ability.GUARD) || !protectedByGuard)) {
-    value -= Math.min(18, 3 * Math.max(0, attack + defense - 7));
-   }
-   if (creature.summoned() && !creature.has(Ability.CHARGE) && !creature.has(Ability.WARD)
-     && (creature.has(Ability.GUARD) || !protectedByGuard)) {
-    int exposure = 0;
-    for (CreatureState threat : opponent.board) {
-     if (threat.has(Ability.BREAKTHROUGH) && threat.attack() >= 6
-       && (threat.has(Ability.WARD) || attack == 0
-        || (!creature.has(Ability.LETHAL) && attack < threat.defense()))) {
-      exposure = Math.max(exposure, threat.attack() - defense);
-     }
-    }
-    value -= Math.min(18, 2 * exposure);
-   }
-  }
-  return value;
- }
-
- private int wardValue(CreatureState target, PlayerState side, PlayerState opponent, int lightestHit,
-        boolean opponentActsFirst, boolean enemy) {
-  if (lightestHit == Integer.MAX_VALUE || (side.hasGuard() && !target.has(Ability.GUARD))) {
-   return 3;
-  }
-  int value = 3 + Math.min(lightestHit, 6);
-  if (!enemy && opponentActsFirst) {
-   CreatureState unshielded = target.withStats(target.attack(), target.defense(),
-     Ability.WARD.removeFrom(target.abilities()));
-   if (threats.easyKnockout(unshielded, side, opponent, false)
-     && !threats.easyKnockout(target, side, opponent, false)) {
-    return value + 4;
-   }
-  }
-  if (enemy) {
-   for (CreatureState attacker : opponent.board) {
-    boolean knocksOut = attacker.attack() >= target.defense()
-      || (attacker.attack() > 0 && attacker.has(Ability.LETHAL));
-    boolean survives = attacker.has(Ability.WARD)
-      || (attacker.defense() > target.attack()
-       && (target.attack() == 0 || !target.has(Ability.LETHAL)));
-    if (knocksOut && survives) {
-     return Math.max(value, opponentActsFirst ? 11 : 10);
-    }
-   }
-  }
-  return value;
- }
-
- private int heldCardValue(PlayerState side) {
-  int value = 0;
-  int bestAnswer = 0;
-  int reserves = 0;
-  for (var instance : side.hand) {
-   var item = instance.definition();
-   if (item.type() == CardType.RED || item.type() == CardType.BLUE) {
-    int effects = Math.min(8, 2 * Math.max(0, -item.defense()))
-      + Math.min(4, Math.max(0, -item.attack()));
-    int abilities = (item.has(Ability.LETHAL) ? 2 : 0) + (item.has(Ability.WARD) ? 2 : 0)
-      + (item.has(Ability.GUARD) ? 1 : 0) + (item.has(Ability.BREAKTHROUGH) ? 1 : 0);
-    int answer = Math.max(1, 5 + effects + abilities - item.cost());
-    if (item.cost() == 0) {
-     reserves += 4;
-    }
-    if (item.defense() <= -8 && item.has(Ability.WARD)) {
-     answer += 8;
-    }
-    bestAnswer = Math.max(bestAnswer, answer);
-    value += answer;
-   } else if (item.type() == CardType.GREEN) {
-    int stats = 4 * Math.max(0, item.attack()) + 3 * Math.max(0, item.defense());
-    int abilities = 4 * Integer.bitCount(item.abilities());
-    reserves += Math.max(2, 4 + stats + abilities - item.cost());
-   } else if (item.has(Ability.CHARGE)
-     && item.attack() <= 1 && item.defense() <= 2 && item.cost() <= 1) {
-    reserves += 15 - 2 * item.cost();
-   } else if (item.cost() == 0) {
-    reserves += 6 + 4 * item.attack() + 3 * item.defense();
-   }
-  }
-  return bestAnswer + Math.min(12, (value - bestAnswer) / 2) + reserves;
- }
-
+final class PositionEvaluator{
+private final ThreatEvaluator threats= new ThreatEvaluator();
+private final HealthRules healthRules= new HealthRules();
+public CombatScore evaluate(GameState state){
+int winner= state.winner();
+if (winner >=0){
+int outcome= winner==0 ? 1 : -1;
+return new CombatScore(outcome,-state.ply() * outcome,0,0,0);
+}
+PlayerState ally= state.ally();
+PlayerState enemy= state.enemy();
+int nextPly= state.ply() + 1;
+var nextDraw= healthRules.resolveDraw(state.defender(),nextPly);
+int defenderHealthAfterDraw= nextDraw.health();
+if (defenderHealthAfterDraw==0){
+int outcome= state.active()==0 ? 1 : -1;
+return new CombatScore(outcome,-nextPly * outcome,0,0,0);
+}
+int margin= ally.health - threats.totalAttack(enemy);
+if (margin <=3 && ally.hasGuard()){
+margin= ally.health - threats.nextAttack(enemy,ally);
+}
+int safety= margin <=0 ? -2 : margin <=3 ? -1 : 0;
+if (state.active()==1 && defenderHealthAfterDraw < ally.health){
+safety--;
+}
+int board= boardValue(ally,enemy,state.active()==0,false)
+- boardValue(enemy,ally,state.active()==1,true)
++ heldCardValue(ally) - heldCardValue(enemy);
+int ownDraw= state.active()==1 ? nextDraw.cardsDrawn()
+: healthRules.resolveDraw(ally,nextPly + 1).cardsDrawn();
+if (ally.handSize() < 6){
+board +=3 * Math.max(0,Math.min(ownDraw,ally.nextDraw - ally.runeDraw) - 1);
+}
+int projectedEnemyHealth= state.active()==0 ? defenderHealthAfterDraw : enemy.health;
+int ownCards= ally.handSize() + ownDraw;
+int enemyCards= enemy.handSize() + Math.min(enemy.deck,enemy.nextDraw - enemy.runeDraw);
+int runePenalty= 0;
+if (enemy.runeDraw > 0 && enemy.handSize() < 2){
+int actualDraw= state.active()==0 ? nextDraw.cardsDrawn()
+: healthRules.resolveDraw(enemy,nextPly + 1).cardsDrawn();
+int bonusDraw= Math.max(0,actualDraw - (enemy.nextDraw - enemy.runeDraw));
+runePenalty= (2 - enemy.handSize()) * bonusDraw;
+}
+int pressure= (30 - projectedEnemyHealth) * 4 + Math.min(ally.health,30) * 3
++ 2 * ownCards - enemyCards - runePenalty;
+return new CombatScore(0,0,safety,board,pressure);
+}
+private int boardValue(PlayerState side,PlayerState opponent,boolean opponentActsFirst,boolean enemy){
+int value= 0;
+int lightestHit= Integer.MAX_VALUE;
+boolean guarded= opponent.hasGuard();
+boolean lethalThreat= false;
+boolean lightAttackTarget= false;
+boolean protectedByGuard= side.hasGuard();
+for (CreatureState threat : opponent.board){
+lethalThreat |=threat.attack() > 0 && threat.has(Ability.LETHAL);
+lightAttackTarget |=(!guarded || threat.has(Ability.GUARD))
+&& (threat.has(Ability.WARD) || (threat.has(Ability.LETHAL) && threat.defense()==1));
+if (threat.attack() > 0){
+lightestHit= Math.min(lightestHit,threat.attack());
+}
+}
+for (CreatureState creature : side.board){
+int attack= creature.attack();
+int defense= creature.defense();
+value +=4 + 4 * attack + 3 * defense;
+if (attack==0){
+value -=creature.has(Ability.GUARD) ? 2 : 3;
+}
+if (attack==1 && lightAttackTarget){
+value +=2;
+}
+if (creature.has(Ability.GUARD)){
+value +=threats.guardValue(creature,side,opponent);
+}
+if (creature.has(Ability.WARD)){
+value +=wardValue(creature,side,opponent,lightestHit,opponentActsFirst,enemy);
+}
+if (attack > 0 && creature.has(Ability.LETHAL)){
+int extraDefense= 0;
+for (CreatureState target : opponent.board){
+if ((!guarded || target.has(Ability.GUARD)) && !target.has(Ability.WARD)){
+extraDefense= Math.max(extraDefense,target.defense() - attack);
+}
+}
+boolean exposedSummon= opponentActsFirst && creature.summoned() && !creature.attacked()
+&& threats.easyKnockout(creature,side,opponent,true);
+value +=exposedSummon ? -1 : 4 + Math.min(12,2 * extraDefense);
+}
+value +=threats.attackAbilityValue(creature,side,opponent,guarded,opponentActsFirst,enemy);
+if (lethalThreat && creature.summoned() && !creature.has(Ability.CHARGE)
+&& !creature.has(Ability.WARD) && (creature.has(Ability.GUARD) || !protectedByGuard)){
+value -=Math.min(18,3 * Math.max(0,attack + defense - 7));
+}
+if (creature.summoned() && !creature.has(Ability.CHARGE) && !creature.has(Ability.WARD)
+&& (creature.has(Ability.GUARD) || !protectedByGuard)){
+int exposure= 0;
+for (CreatureState threat : opponent.board){
+if (threat.has(Ability.BREAKTHROUGH) && threat.attack() >=6
+&& (threat.has(Ability.WARD) || attack==0
+|| (!creature.has(Ability.LETHAL) && attack < threat.defense()))){
+exposure= Math.max(exposure,threat.attack() - defense);
+}
+}
+value -=Math.min(18,2 * exposure);
+}
+}
+return value;
+}
+private int wardValue(CreatureState target,PlayerState side,PlayerState opponent,int lightestHit,
+boolean opponentActsFirst,boolean enemy){
+if (lightestHit==Integer.MAX_VALUE || (side.hasGuard() && !target.has(Ability.GUARD))){
+return 3;
+}
+int value= 3 + Math.min(lightestHit,6);
+if (!enemy && opponentActsFirst){
+CreatureState unshielded= target.withStats(target.attack(),target.defense(),
+Ability.WARD.removeFrom(target.abilities()));
+if (threats.easyKnockout(unshielded,side,opponent,false)
+&& !threats.easyKnockout(target,side,opponent,false)){
+return value + 4;
+}
+}
+if (enemy){
+for (CreatureState attacker : opponent.board){
+boolean knocksOut= attacker.attack() >=target.defense()
+|| (attacker.attack() > 0 && attacker.has(Ability.LETHAL));
+boolean survives= attacker.has(Ability.WARD)
+|| (attacker.defense() > target.attack()
+&& (target.attack()==0 || !target.has(Ability.LETHAL)));
+if (knocksOut && survives){
+return Math.max(value,opponentActsFirst ? 11 : 10);
+}
+}
+}
+return value;
+}
+private int heldCardValue(PlayerState side){
+int value= 0;
+int bestAnswer= 0;
+int reserves= 0;
+for (var instance : side.hand){
+var item= instance.definition();
+if (item.type()==CardType.RED || item.type()==CardType.BLUE){
+int effects= Math.min(8,2 * Math.max(0,-item.defense()))
++ Math.min(4,Math.max(0,-item.attack()));
+int abilities= (item.has(Ability.LETHAL) ? 2 : 0) + (item.has(Ability.WARD) ? 2 : 0)
++ (item.has(Ability.GUARD) ? 1 : 0) + (item.has(Ability.BREAKTHROUGH) ? 1 : 0);
+int answer= Math.max(1,5 + effects + abilities - item.cost());
+if (item.cost()==0){
+reserves +=4;
+}
+if (item.defense() <=-8 && item.has(Ability.WARD)){
+answer +=8;
+}
+bestAnswer= Math.max(bestAnswer,answer);
+value +=answer;
+} else if (item.type()==CardType.GREEN){
+int stats= 4 * Math.max(0,item.attack()) + 3 * Math.max(0,item.defense());
+int abilities= 4 * Integer.bitCount(item.abilities());
+reserves +=Math.max(2,4 + stats + abilities - item.cost());
+} else if (item.has(Ability.CHARGE)
+&& item.attack() <=1 && item.defense() <=2 && item.cost() <=1){
+reserves +=15 - 2 * item.cost();
+} else if (item.cost()==0){
+reserves +=6 + 4 * item.attack() + 3 * item.defense();
+}
+}
+return bestAnswer + Math.min(12,(value - bestAnswer) / 2) + reserves;
+}
 }
 
-final class ThreatEvaluator {
- public int guardValue(CreatureState guard, PlayerState side, PlayerState opponent) {
-  int pressure = totalAttack(opponent);
-  if (pressure == 0) {
-   return 0;
-  }
-  int protectedValue = 0;
-  for (CreatureState ally : side.board) {
-   if (!ally.has(Ability.GUARD) && ally.attack() > 0) {
-    boolean keyAbility = ally.has(Ability.DRAIN) || ally.has(Ability.BREAKTHROUGH)
-      || ally.has(Ability.LETHAL);
-    protectedValue = Math.max(protectedValue, Math.max(0, ally.attack() - 2) + (keyAbility ? 3 : 0));
-   }
-  }
-  int danger = Math.max(0, pressure + 5 - side.health);
-  return Math.min(guard.defense() + (guard.has(Ability.WARD) ? 2 : 0), danger + protectedValue);
- }
-
- public int boardThreat(PlayerState side, PlayerState opponent) {
-  int threat = 0;
-  boolean guarded = opponent.hasGuard();
-  for (CreatureState creature : side.board) {
-   int attack = creature.attack();
-   threat += 3 * attack + (attack > 0 ? 3 : 0);
-   if (attack > 0 && creature.has(Ability.LETHAL)) {
-    threat += 9;
-   }
-   threat += attackAbilityValue(creature, side, opponent, guarded, false, true);
-   if (creature.has(Ability.GUARD)) {
-    threat += 3;
-   }
-  }
-  return threat;
- }
-
- int attackAbilityValue(CreatureState attacker, PlayerState side, PlayerState opponent, boolean guarded,
-         boolean opponentActsFirst, boolean recurringDrain) {
-  int attack = attacker.attack();
-  int healing = attacker.has(Ability.DRAIN) ? Math.min(attack, Math.max(0, 30 - side.health)) : 0;
-  if (attacker.has(Ability.DRAIN) && attack > 0) {
-   if (attack >= 2) {
-    int durability = Math.min(5, attacker.defense()) + (attacker.has(Ability.WARD) ? 2 : 0);
-    healing += recurringDrain ? Math.min(4, 1 + attack / 2)
-      : 6 * attack + Math.max(0, attack - 4) * durability;
-   }
-   if (healing > 0 && opponentActsFirst && easyKnockout(attacker, side, opponent, false)) {
-    healing /= 4;
-   }
-  }
-  boolean breakthrough = attacker.has(Ability.BREAKTHROUGH);
-  if (attack == 0 || (healing == 0 && !breakthrough)) {
-   return 0;
-  }
-
-  int best = guarded ? 0 : healing;
-  for (CreatureState target : opponent.board) {
-   if ((guarded && !target.has(Ability.GUARD)) || target.has(Ability.WARD)) {
-    continue;
-   }
-   int excess = breakthrough ? Math.max(0, attack - target.defense()) : 0;
-   if (!recurringDrain) {
-    excess += excess * Math.max(0, attack - 4) / 2;
-   }
-   int retaliation = attacker.has(Ability.WARD) ? 0 : target.attack();
-   if (retaliation > 0 && target.has(Ability.LETHAL)) {
-    retaliation = attacker.defense();
-   }
-   int adjustedExcess = excess * (attacker.defense() + Math.max(0, attacker.defense() - retaliation))
-     / (2 * attacker.defense());
-   best = Math.max(best, healing + adjustedExcess);
-  }
-  return best;
- }
-
- boolean easyKnockout(CreatureState attacker, PlayerState side, PlayerState opponent, boolean smallOnly) {
-  if (side.hasGuard() && !attacker.has(Ability.GUARD)) {
-   return false;
-  }
-  int hits = 0;
-  int damage = 0;
-  int smallest = Integer.MAX_VALUE;
-  int lethalHits = 0;
-  for (CreatureState threat : opponent.board) {
-   if (threat.attack() > 0 && (!smallOnly || (threat.attack() <= 2 && threat.defense() <= 2))) {
-    hits++;
-    damage += threat.attack();
-    smallest = Math.min(smallest, threat.attack());
-    lethalHits += threat.has(Ability.LETHAL) ? 1 : 0;
-   }
-  }
-  if (smallOnly && hits < 2) {
-   return false;
-  }
-  if (attacker.has(Ability.WARD)) {
-   return hits >= 2 && (lethalHits > 0 || damage - smallest >= attacker.defense());
-  }
-  return lethalHits > 0 || damage >= attacker.defense();
- }
-
- public int nextAttack(PlayerState attacker, PlayerState defender) {
-  if (!defender.hasGuard()) {
-   return totalAttack(attacker);
-  }
-  int[] power = new int[attacker.board.size()];
-  int count = 0;
-  int lethal = 0;
-  int pierce = 0;
-  for (CreatureState creature : attacker.board) {
-   if (creature.attack() > 0) {
-    power[count] = creature.attack();
-    lethal |= creature.has(Ability.LETHAL) ? 1 << count : 0;
-    pierce |= creature.has(Ability.BREAKTHROUGH) ? 1 << count : 0;
-    count++;
-   }
-  }
-  if (count == 0) {
-   return 0;
-  }
-
-  int size = 1 << count;
-  int[] sums = new int[size];
-  for (int mask = 1; mask < size; mask++) {
-   sums[mask] = sums[mask & (mask - 1)] + power[Integer.numberOfTrailingZeros(mask)];
-  }
-  int[] cleared = new int[size];
-  int[] blocked = new int[size];
-  int[] nextCleared = new int[size];
-  int[] nextBlocked = new int[size];
-  int[] knockouts = new int[size];
-  Arrays.fill(cleared, -1);
-  Arrays.fill(blocked, -1);
-  cleared[0] = 0;
-
-  int all = size - 1;
-  for (CreatureState guard : defender.board) {
-   if (!guard.has(Ability.GUARD)) {
-    continue;
-   }
-   fillKnockouts(guard, lethal, pierce, sums, knockouts);
-   Arrays.fill(nextCleared, -1);
-   Arrays.fill(nextBlocked, -1);
-   for (int used = 0; used < size; used++) {
-    int already = Math.max(cleared[used], blocked[used]);
-    if (already < 0) {
-     continue;
-    }
-    nextBlocked[used] = Math.max(nextBlocked[used], already);
-    int free = all ^ used;
-    for (int hits = free; hits > 0; hits = (hits - 1) & free) {
-     int excess = knockouts[hits];
-     if (excess < 0) {
-      continue;
-     }
-     int spent = used | hits;
-     if (cleared[used] >= 0) {
-      nextCleared[spent] = Math.max(nextCleared[spent], cleared[used] + excess);
-     }
-     if (blocked[used] >= 0) {
-      nextBlocked[spent] = Math.max(nextBlocked[spent], blocked[used] + excess);
-     }
-    }
-   }
-   int[] swap = cleared;
-   cleared = nextCleared;
-   nextCleared = swap;
-   swap = blocked;
-   blocked = nextBlocked;
-   nextBlocked = swap;
-  }
-
-  int best = 0;
-  for (int used = 0; used < size; used++) {
-   best = Math.max(best, blocked[used]);
-   if (cleared[used] >= 0) {
-    best = Math.max(best, cleared[used] + sums[all ^ used]);
-   }
-  }
-  return best;
- }
-
- private void fillKnockouts(CreatureState guard, int lethal, int pierce, int[] sums, int[] knockouts) {
-  Arrays.fill(knockouts, -1);
-  int defense = guard.defense();
-  boolean ward = guard.has(Ability.WARD);
-  for (int hits = 1; hits < sums.length; hits++) {
-   for (int finishing = hits; finishing != 0; finishing &= finishing - 1) {
-    int last = Integer.lowestOneBit(finishing);
-    int earlier = hits ^ last;
-    if (ward) {
-     for (int absorbed = earlier; absorbed != 0; absorbed &= absorbed - 1) {
-      int shieldHit = Integer.lowestOneBit(absorbed);
-      int damaging = earlier ^ shieldHit;
-      knockouts[hits] = Math.max(knockouts[hits],
-        finishingDamage(damaging, last, defense, lethal, pierce, sums));
-     }
-    } else {
-     knockouts[hits] = Math.max(knockouts[hits],
-       finishingDamage(earlier, last, defense, lethal, pierce, sums));
-    }
-   }
-  }
- }
-
- private int finishingDamage(int earlier, int last, int defense, int lethal, int pierce, int[] sums) {
-  if ((earlier & lethal) != 0 || sums[earlier] >= defense) {
-   return -1;
-  }
-  int difference = sums[earlier | last] - defense;
-  if (difference < 0 && (last & lethal) == 0) {
-   return -1;
-  }
-  return (last & pierce) != 0 ? Math.max(0, difference) : 0;
- }
-
- int totalAttack(PlayerState attacker) {
-  int attack = 0;
-  for (CreatureState creature : attacker.board) {
-   attack += creature.attack();
-  }
-  return attack;
- }
+final class ThreatEvaluator{
+public int guardValue(CreatureState guard,PlayerState side,PlayerState opponent){
+int pressure= totalAttack(opponent);
+if (pressure==0){
+return 0;
+}
+int protectedValue= 0;
+for (CreatureState ally : side.board){
+if (!ally.has(Ability.GUARD) && ally.attack() > 0){
+boolean keyAbility= ally.has(Ability.DRAIN) || ally.has(Ability.BREAKTHROUGH)
+|| ally.has(Ability.LETHAL);
+protectedValue= Math.max(protectedValue,Math.max(0,ally.attack() - 2) + (keyAbility ? 3 : 0));
+}
+}
+int danger= Math.max(0,pressure + 5 - side.health);
+return Math.min(guard.defense() + (guard.has(Ability.WARD) ? 2 : 0),danger + protectedValue);
+}
+public int boardThreat(PlayerState side,PlayerState opponent){
+int threat= 0;
+boolean guarded= opponent.hasGuard();
+for (CreatureState creature : side.board){
+int attack= creature.attack();
+threat +=3 * attack + (attack > 0 ? 3 : 0);
+if (attack > 0 && creature.has(Ability.LETHAL)){
+threat +=9;
+}
+threat +=attackAbilityValue(creature,side,opponent,guarded,false,true);
+if (creature.has(Ability.GUARD)){
+threat +=3;
+}
+}
+return threat;
+}
+int attackAbilityValue(CreatureState attacker,PlayerState side,PlayerState opponent,boolean guarded,
+boolean opponentActsFirst,boolean recurringDrain){
+int attack= attacker.attack();
+int healing= attacker.has(Ability.DRAIN) ? Math.min(attack,Math.max(0,30 - side.health)) : 0;
+if (attacker.has(Ability.DRAIN) && attack > 0){
+if (attack >=2){
+int durability= Math.min(5,attacker.defense()) + (attacker.has(Ability.WARD) ? 2 : 0);
+healing +=recurringDrain ? Math.min(4,1 + attack / 2)
+: 6 * attack + Math.max(0,attack - 4) * durability;
+}
+if (healing > 0 && opponentActsFirst && easyKnockout(attacker,side,opponent,false)){
+healing /=4;
+}
+}
+boolean breakthrough= attacker.has(Ability.BREAKTHROUGH);
+if (attack==0 || (healing==0 && !breakthrough)){
+return 0;
+}
+int best= guarded ? 0 : healing;
+for (CreatureState target : opponent.board){
+if ((guarded && !target.has(Ability.GUARD)) || target.has(Ability.WARD)){
+continue;
+}
+int excess= breakthrough ? Math.max(0,attack - target.defense()) : 0;
+if (!recurringDrain){
+excess +=excess * Math.max(0,attack - 4) / 2;
+}
+int retaliation= attacker.has(Ability.WARD) ? 0 : target.attack();
+if (retaliation > 0 && target.has(Ability.LETHAL)){
+retaliation= attacker.defense();
+}
+int adjustedExcess= excess * (attacker.defense() + Math.max(0,attacker.defense() - retaliation))
+/ (2 * attacker.defense());
+best= Math.max(best,healing + adjustedExcess);
+}
+return best;
+}
+boolean easyKnockout(CreatureState attacker,PlayerState side,PlayerState opponent,boolean smallOnly){
+if (side.hasGuard() && !attacker.has(Ability.GUARD)){
+return false;
+}
+int hits= 0;
+int damage= 0;
+int smallest= Integer.MAX_VALUE;
+int lethalHits= 0;
+for (CreatureState threat : opponent.board){
+if (threat.attack() > 0 && (!smallOnly || (threat.attack() <=2 && threat.defense() <=2))){
+hits++;
+damage +=threat.attack();
+smallest= Math.min(smallest,threat.attack());
+lethalHits +=threat.has(Ability.LETHAL) ? 1 : 0;
+}
+}
+if (smallOnly && hits < 2){
+return false;
+}
+if (attacker.has(Ability.WARD)){
+return hits >=2 && (lethalHits > 0 || damage - smallest >=attacker.defense());
+}
+return lethalHits > 0 || damage >=attacker.defense();
+}
+public int nextAttack(PlayerState attacker,PlayerState defender){
+if (!defender.hasGuard()){
+return totalAttack(attacker);
+}
+int[] power= new int[attacker.board.size()];
+int count= 0;
+int lethal= 0;
+int pierce= 0;
+for (CreatureState creature : attacker.board){
+if (creature.attack() > 0){
+power[count]= creature.attack();
+lethal |=creature.has(Ability.LETHAL) ? 1 << count : 0;
+pierce |=creature.has(Ability.BREAKTHROUGH) ? 1 << count : 0;
+count++;
+}
+}
+if (count==0){
+return 0;
+}
+int size= 1 << count;
+int[] sums= new int[size];
+for (int mask= 1;mask < size;mask++){
+sums[mask]= sums[mask & (mask - 1)] + power[Integer.numberOfTrailingZeros(mask)];
+}
+int[] cleared= new int[size];
+int[] blocked= new int[size];
+int[] nextCleared= new int[size];
+int[] nextBlocked= new int[size];
+int[] knockouts= new int[size];
+Arrays.fill(cleared,-1);
+Arrays.fill(blocked,-1);
+cleared[0]= 0;
+int all= size - 1;
+for (CreatureState guard : defender.board){
+if (!guard.has(Ability.GUARD)){
+continue;
+}
+fillKnockouts(guard,lethal,pierce,sums,knockouts);
+Arrays.fill(nextCleared,-1);
+Arrays.fill(nextBlocked,-1);
+for (int used= 0;used < size;used++){
+int already= Math.max(cleared[used],blocked[used]);
+if (already < 0){
+continue;
+}
+nextBlocked[used]= Math.max(nextBlocked[used],already);
+int free= all ^ used;
+for (int hits= free;hits > 0;hits= (hits - 1) & free){
+int excess= knockouts[hits];
+if (excess < 0){
+continue;
+}
+int spent= used | hits;
+if (cleared[used] >=0){
+nextCleared[spent]= Math.max(nextCleared[spent],cleared[used] + excess);
+}
+if (blocked[used] >=0){
+nextBlocked[spent]= Math.max(nextBlocked[spent],blocked[used] + excess);
+}
+}
+}
+int[] swap= cleared;
+cleared= nextCleared;
+nextCleared= swap;
+swap= blocked;
+blocked= nextBlocked;
+nextBlocked= swap;
+}
+int best= 0;
+for (int used= 0;used < size;used++){
+best= Math.max(best,blocked[used]);
+if (cleared[used] >=0){
+best= Math.max(best,cleared[used] + sums[all ^ used]);
+}
+}
+return best;
+}
+private void fillKnockouts(CreatureState guard,int lethal,int pierce,int[] sums,int[] knockouts){
+Arrays.fill(knockouts,-1);
+int defense= guard.defense();
+boolean ward= guard.has(Ability.WARD);
+for (int hits= 1;hits < sums.length;hits++){
+for (int finishing= hits;finishing !=0;finishing &=finishing - 1){
+int last= Integer.lowestOneBit(finishing);
+int earlier= hits ^ last;
+if (ward){
+for (int absorbed= earlier;absorbed !=0;absorbed &=absorbed - 1){
+int shieldHit= Integer.lowestOneBit(absorbed);
+int damaging= earlier ^ shieldHit;
+knockouts[hits]= Math.max(knockouts[hits],
+finishingDamage(damaging,last,defense,lethal,pierce,sums));
+}
+} else{
+knockouts[hits]= Math.max(knockouts[hits],
+finishingDamage(earlier,last,defense,lethal,pierce,sums));
+}
+}
+}
+}
+private int finishingDamage(int earlier,int last,int defense,int lethal,int pierce,int[] sums){
+if ((earlier & lethal) !=0 || sums[earlier] >=defense){
+return -1;
+}
+int difference= sums[earlier | last] - defense;
+if (difference < 0 && (last & lethal)==0){
+return -1;
+}
+return (last & pierce) !=0 ? Math.max(0,difference) : 0;
+}
+int totalAttack(PlayerState attacker){
+int attack= 0;
+for (CreatureState creature : attacker.board){
+attack +=creature.attack();
+}
+return attack;
+}
 }
 
-final class ActionSimulator {
- private final HealthRules healthRules = new HealthRules();
- private final AttackResolver attacks = new AttackResolver();
- private final ItemResolver items = new ItemResolver();
-
- public GameState apply(GameState before, Action action) {
-  GameState after = before.copy();
-  if (action.type() == ActionType.ATTACK) {
-   attacks.apply(after, action);
-   return after;
-  }
-
-  PlayerState actor = after.actor();
-  CardInstance instance = actor.card(action.source());
-  CardDefinition card = instance.definition();
-  actor.hand.remove(instance);
-  actor.mana -= card.cost();
-
-  int enemyHealthChange = card.enemyHealth();
-  if (action.type() == ActionType.SUMMON) {
-   actor.addCreature(new CreatureState(instance.id(), card.attack(), card.defense(),
-     card.abilities(), true, false, card.cost()));
-  } else {
-   if (action.target() != Action.HERO) {
-    items.applyToCreature(after, card, action.target());
-   }
-   enemyHealthChange = items.enemyHealthChange(card, action.target());
-  }
-  healthRules.change(actor, card.selfHealth());
-  healthRules.change(after.defender(), enemyHealthChange);
-  actor.nextDraw += card.draw();
-  return after;
- }
+final class ActionSimulator{
+private final HealthRules healthRules= new HealthRules();
+private final AttackResolver attacks= new AttackResolver();
+private final ItemResolver items= new ItemResolver();
+public GameState apply(GameState before,Action action){
+GameState after= before.copy();
+if (action.type()==ActionType.ATTACK){
+attacks.apply(after,action);
+return after;
+}
+PlayerState actor= after.actor();
+CardInstance instance= actor.card(action.source());
+CardDefinition card= instance.definition();
+actor.hand.remove(instance);
+actor.mana -=card.cost();
+int enemyHealthChange= card.enemyHealth();
+if (action.type()==ActionType.SUMMON){
+actor.addCreature(new CreatureState(instance.id(),card.attack(),card.defense(),
+card.abilities(),true,false,card.cost()));
+} else{
+if (action.target() !=Action.HERO){
+items.applyToCreature(after,card,action.target());
+}
+enemyHealthChange= items.enemyHealthChange(card,action.target());
+}
+healthRules.change(actor,card.selfHealth());
+healthRules.change(after.defender(),enemyHealthChange);
+actor.nextDraw +=card.draw();
+return after;
+}
 }
 
-final class AttackResolver {
- private final HealthRules healthRules = new HealthRules();
-
- public void apply(GameState state, Action action) {
-  CreatureState attacker = state.actor().creature(action.source());
-  if (action.target() == Action.HERO) {
-   state.actor().updateCreature(attacker.afterAttack());
-   if (attacker.has(Ability.DRAIN)) {
-    healthRules.change(state.actor(), attacker.attack());
-   }
-   healthRules.change(state.defender(), -attacker.attack());
-   return;
-  }
-
-  CreatureState defender = state.defender().creature(action.target());
-  int outgoing = defender.has(Ability.WARD) ? 0 : attacker.attack();
-  int incoming = attacker.has(Ability.WARD) ? 0 : defender.attack();
-  CreatureState attacked = takeDamage(defender, attacker, outgoing);
-  CreatureState countered = takeDamage(attacker.afterAttack(), defender, incoming);
-  state.defender().updateCreature(attacked);
-  state.actor().updateCreature(countered);
-
-  if (outgoing > 0 && attacker.has(Ability.DRAIN)) {
-   healthRules.change(state.actor(), attacker.attack());
-  }
-  if (outgoing > defender.defense() && attacker.has(Ability.BREAKTHROUGH)) {
-   healthRules.change(state.defender(), defender.defense() - outgoing);
-  }
- }
-
- private CreatureState takeDamage(CreatureState target, CreatureState source, int damage) {
-  int abilities = target.abilities();
-  if (source.attack() > 0) {
-   abilities = Ability.WARD.removeFrom(abilities);
-  }
-  int defense = damage > 0 && source.has(Ability.LETHAL) ? 0 : target.defense() - damage;
-  return target.withStats(target.attack(), defense, abilities);
- }
+final class AttackResolver{
+private final HealthRules healthRules= new HealthRules();
+public void apply(GameState state,Action action){
+CreatureState attacker= state.actor().creature(action.source());
+if (action.target()==Action.HERO){
+state.actor().updateCreature(attacker.afterAttack());
+if (attacker.has(Ability.DRAIN)){
+healthRules.change(state.actor(),attacker.attack());
+}
+healthRules.change(state.defender(),-attacker.attack());
+return;
+}
+CreatureState defender= state.defender().creature(action.target());
+int outgoing= defender.has(Ability.WARD) ? 0 : attacker.attack();
+int incoming= attacker.has(Ability.WARD) ? 0 : defender.attack();
+CreatureState attacked= takeDamage(defender,attacker,outgoing);
+CreatureState countered= takeDamage(attacker.afterAttack(),defender,incoming);
+state.defender().updateCreature(attacked);
+state.actor().updateCreature(countered);
+if (outgoing > 0 && attacker.has(Ability.DRAIN)){
+healthRules.change(state.actor(),attacker.attack());
+}
+if (outgoing > defender.defense() && attacker.has(Ability.BREAKTHROUGH)){
+healthRules.change(state.defender(),defender.defense() - outgoing);
+}
+}
+private CreatureState takeDamage(CreatureState target,CreatureState source,int damage){
+int abilities= target.abilities();
+if (source.attack() > 0){
+abilities= Ability.WARD.removeFrom(abilities);
+}
+int defense= damage > 0 && source.has(Ability.LETHAL) ? 0 : target.defense() - damage;
+return target.withStats(target.attack(),defense,abilities);
+}
 }
 
-final class HealthRules {
- private static final int FATIGUE_TURN = 50;
-
- public void change(PlayerState player, int delta) {
-  player.health += delta;
-  while (delta < 0 && player.rune > 0 && player.health <= player.rune) {
-   player.rune -= 5;
-   player.nextDraw++;
-   player.runeDraw++;
-  }
- }
-
- public record DrawResult(int cardsDrawn, int health, int nextRune) {}
-
- public DrawResult resolveDraw(PlayerState player, int ply) {
-  int cardsInDeck = ply / 2 >= FATIGUE_TURN ? 0 : player.deck;
-  int freeSlots = PlayerState.HAND_LIMIT - player.handSize();
-  int drawn = Math.min(player.nextDraw, Math.min(cardsInDeck, freeSlots));
-  if (cardsInDeck > freeSlots || player.nextDraw <= cardsInDeck) {
-   return new DrawResult(drawn, player.health, player.rune);
-  }
-  int missedDraws = player.nextDraw - cardsInDeck;
-  return new DrawResult(drawn, Math.max(0, player.rune - (missedDraws - 1) * 5),
-    Math.max(0, player.rune - missedDraws * 5));
- }
-
- public int healthAfterDraw(PlayerState player, int ply) {
-  return resolveDraw(player, ply).health();
- }
+final class HealthRules{
+private static final int FATIGUE_TURN= 50;
+public void change(PlayerState player,int delta){
+player.health +=delta;
+while (delta < 0 && player.rune > 0 && player.health <=player.rune){
+player.rune -=5;
+player.nextDraw++;
+player.runeDraw++;
+}
+}
+record DrawResult(int cardsDrawn,int health,int nextRune){}
+public DrawResult resolveDraw(PlayerState player,int ply){
+int cardsInDeck= ply / 2 >=FATIGUE_TURN ? 0 : player.deck;
+int freeSlots= PlayerState.HAND_LIMIT - player.handSize();
+int drawn= Math.min(player.nextDraw,Math.min(cardsInDeck,freeSlots));
+if (cardsInDeck > freeSlots || player.nextDraw <=cardsInDeck){
+return new DrawResult(drawn,player.health,player.rune);
+}
+int missedDraws= player.nextDraw - cardsInDeck;
+return new DrawResult(drawn,Math.max(0,player.rune - (missedDraws - 1) * 5),
+Math.max(0,player.rune - missedDraws * 5));
+}
+public int healthAfterDraw(PlayerState player,int ply){
+return resolveDraw(player,ply).health();
+}
 }
 
-final class ItemResolver {
- public void applyToCreature(GameState state, CardDefinition item, int id) {
-  boolean friendly = item.type() == CardType.GREEN;
-  PlayerState owner = friendly ? state.actor() : state.defender();
-  CreatureState target = owner.creature(id);
-
-  int abilities = friendly ? target.abilities() | item.abilities() : target.abilities() & ~item.abilities();
-  int defense = target.defense();
-  if (item.defense() < 0 && Ability.WARD.in(abilities)) {
-   abilities = Ability.WARD.removeFrom(abilities);
-  } else {
-   defense += item.defense();
-  }
-  owner.updateCreature(target.withStats(Math.max(0, target.attack() + item.attack()), defense, abilities));
- }
-
- public int enemyHealthChange(CardDefinition item, int target) {
-  return item.enemyHealth() + (target == Action.HERO ? item.defense() : 0);
- }
+final class ItemResolver{
+public void applyToCreature(GameState state,CardDefinition item,int id){
+boolean friendly= item.type()==CardType.GREEN;
+PlayerState owner= friendly ? state.actor() : state.defender();
+CreatureState target= owner.creature(id);
+int abilities= friendly ? target.abilities() | item.abilities() : target.abilities() & ~item.abilities();
+int defense= target.defense();
+if (item.defense() < 0 && Ability.WARD.in(abilities)){
+abilities= Ability.WARD.removeFrom(abilities);
+} else{
+defense +=item.defense();
+}
+owner.updateCreature(target.withStats(Math.max(0,target.attack() + item.attack()),defense,abilities));
+}
+public int enemyHealthChange(CardDefinition item,int target){
+return item.enemyHealth() + (target==Action.HERO ? item.defense() : 0);
+}
 }
 
-final class LegalActionGenerator {
- public List<Action> generate(GameState state) {
-  List<Action> actions = new ArrayList<>();
-  if (state.winner() >= 0) {
-   return actions;
-  }
-  PlayerState actor = state.actor();
-  PlayerState defender = state.defender();
-  boolean guarded = defender.hasGuard();
-
-  for (CreatureState creature : actor.board) {
-   if (!creature.ready()) {
-    continue;
-   }
-   if (!guarded) {
-    actions.add(Action.attack(creature.id(), Action.HERO));
-   }
-   for (CreatureState target : defender.board) {
-    if (!guarded || target.has(Ability.GUARD)) {
-     actions.add(Action.attack(creature.id(), target.id()));
-    }
-   }
-  }
-  for (CardInstance instance : actor.hand) {
-   CardDefinition card = instance.definition();
-   if (card.cost() > actor.mana) {
-    continue;
-   }
-   if (card.type() == CardType.CREATURE) {
-    if (actor.board.size() < PlayerState.BOARD_LIMIT) {
-     actions.add(Action.summon(instance.id()));
-    }
-   } else {
-    PlayerState targets = card.type() == CardType.GREEN ? actor : defender;
-    for (CreatureState target : targets.board) {
-     actions.add(Action.use(instance.id(), target.id()));
-    }
-    if (card.type() == CardType.BLUE) {
-     actions.add(Action.use(instance.id(), Action.HERO));
-    }
-   }
-  }
-  return actions;
- }
-
+final class LegalActionGenerator{
+public List<Action> generate(GameState state){
+List<Action> actions= new ArrayList<>();
+if (state.winner() >=0){
+return actions;
+}
+PlayerState actor= state.actor();
+PlayerState defender= state.defender();
+boolean guarded= defender.hasGuard();
+for (CreatureState creature : actor.board){
+if (!creature.ready()){
+continue;
+}
+if (!guarded){
+actions.add(Action.attack(creature.id(),Action.HERO));
+}
+for (CreatureState target : defender.board){
+if (!guarded || target.has(Ability.GUARD)){
+actions.add(Action.attack(creature.id(),target.id()));
+}
+}
+}
+for (CardInstance instance : actor.hand){
+CardDefinition card= instance.definition();
+if (card.cost() > actor.mana){
+continue;
+}
+if (card.type()==CardType.CREATURE){
+if (actor.board.size() < PlayerState.BOARD_LIMIT){
+actions.add(Action.summon(instance.id()));
+}
+} else{
+PlayerState targets= card.type()==CardType.GREEN ? actor : defender;
+for (CreatureState target : targets.board){
+actions.add(Action.use(instance.id(),target.id()));
+}
+if (card.type()==CardType.BLUE){
+actions.add(Action.use(instance.id(),Action.HERO));
+}
+}
+}
+return actions;
+}
 }
 
-final class TurnTransition {
- private final HealthRules healthRules = new HealthRules();
-
- public GameState next(GameState previous, List<CardDefinition> drawSample) {
-  GameState next = new GameState(previous.ally().copy(), previous.enemy().copy(),
-    1 - previous.active(), previous.ply() + 1);
-  PlayerState starting = next.actor();
-
-  starting.maxMana = Math.min(starting.maxMana + 1, starting.bonusMana ? 13 : 12);
-  if (starting.bonusMana && starting.mana == 0) {
-   starting.bonusMana = false;
-   starting.maxMana--;
-  }
-  starting.mana = starting.maxMana;
-  starting.board.replaceAll(creature -> creature.refreshed());
-
-  var draw = healthRules.resolveDraw(starting, next.ply());
-  starting.nextDraw = 1;
-  starting.runeDraw = 0;
-  starting.deck -= draw.cardsDrawn();
-  starting.health = draw.health();
-  starting.rune = draw.nextRune();
-  for (int i = 0; i < draw.cardsDrawn(); i++) {
-   if (i < drawSample.size()) {
-    starting.hand.add(new CardInstance(-1000 - next.ply() * 16 - i, drawSample.get(i)));
-   } else {
-    starting.hiddenHand++;
-   }
-  }
-  return next;
- }
+final class TurnTransition{
+private final HealthRules healthRules= new HealthRules();
+public GameState next(GameState previous,List<CardDefinition> drawSample){
+GameState next= new GameState(previous.ally().copy(),previous.enemy().copy(),
+1 - previous.active(),previous.ply() + 1);
+PlayerState starting= next.actor();
+starting.maxMana= Math.min(starting.maxMana + 1,starting.bonusMana ? 13 : 12);
+if (starting.bonusMana && starting.mana==0){
+starting.bonusMana= false;
+starting.maxMana--;
+}
+starting.mana= starting.maxMana;
+starting.board.replaceAll(creature -> creature.refreshed());
+var draw= healthRules.resolveDraw(starting,next.ply());
+starting.nextDraw= 1;
+starting.runeDraw= 0;
+starting.deck -=draw.cardsDrawn();
+starting.health= draw.health();
+starting.rune= draw.nextRune();
+for (int i= 0;i < draw.cardsDrawn();i++){
+if (i < drawSample.size()){
+starting.hand.add(new CardInstance(-1000 - next.ply() * 16 - i,drawSample.get(i)));
+} else{
+starting.hiddenHand++;
+}
+}
+return next;
+}
 }
 
-record BattleDecision(PlanAssessment chosen, List<PlanAssessment> comparisons, int depth,
-        int nodes, int truncatedTurns, long elapsedMillis, String cutoff) {
+record BattleDecision(PlanAssessment chosen,List<PlanAssessment> comparisons,int depth,
+int nodes,SearchBudget.Truncations truncations,long elapsedMillis,String cutoff,String hiddenComparison){
+public int truncatedTurns(){
+return truncations.total();
+}
 }
 
-final class CandidatePool {
- private final Initial initial;
- private final int alternativesPerFamily;
- private static final ThreatEvaluator THREATS = new ThreatEvaluator();
- private final EnumMap<PlanFamily, List<FamilyPlan>> families = new EnumMap<>(PlanFamily.class);
-
- private record FamilyPlan(int value, TurnPlan plan) {}
- record Initial(GameState state, int threat, int guard, int development, int safety, boolean hasItem) {
-  Initial(GameState state, int safety) {
-   this(state, THREATS.boardThreat(state.enemy(), state.ally()),
-     protection(state.ally(), state.enemy()), CandidatePool.development(state.ally()), safety,
-     state.ally().hand.stream().anyMatch(card -> card.definition().type() != CardType.CREATURE));
-  }
- }
-
- CandidatePool(Initial initial, int alternativesPerFamily) {
-  this.initial = initial;
-  this.alternativesPerFamily = alternativesPerFamily;
- }
-
- void offer(TurnPlan plan) {
-  if (plan.end().winner() == 1) {
-   return;
-  }
-  PlayerState ally = plan.end().ally();
-  PlayerState enemy = plan.end().enemy();
-  GameState start = initial.state();
-  int summoned = 0;
-  boolean spentItem = false;
-  for (var action : plan.actions()) {
-   summoned += action.type() == ActionType.SUMMON ? 1 : 0;
-   spentItem |= action.type() == ActionType.USE;
-  }
-  keep(PlanFamily.REMOVAL, initial.threat() - THREATS.boardThreat(enemy, start.ally()), plan);
-  int safetyGain = plan.score().safety() - initial.safety();
-  int guardGain = protection(ally, start.enemy()) - initial.guard();
-  keep(PlanFamily.PROTECTION, 64 * safetyGain + guardGain, plan);
-  if (summoned > 0) {
-   keep(PlanFamily.DEVELOPMENT, 4096 * summoned + development(ally) - initial.development(), plan);
-  }
-  keep(PlanFamily.PRESSURE, start.enemy().health - enemy.health, plan);
-  if (initial.hasItem()) {
-   keep(spentItem ? PlanFamily.ITEMS : PlanFamily.CONSERVATION, 1, plan);
-  }
- }
-
- private static int protection(PlayerState side, PlayerState opponent) {
-  int value = 0;
-  for (var creature : side.board) {
-   if (creature.has(Ability.GUARD)) {
-    value += THREATS.guardValue(creature, side, opponent);
-   }
-  }
-  return value;
- }
-
- private static int development(PlayerState side) {
-  int value = 0;
-  for (var creature : side.board) {
-   value += 2 * creature.attack() + creature.defense();
-  }
-  return value;
- }
-
- private void keep(PlanFamily family, int value, TurnPlan plan) {
-  if (value <= 0) {
-   return;
-  }
-  List<FamilyPlan> group = families.computeIfAbsent(family, ignored -> new ArrayList<>(alternativesPerFamily));
-  int index = 0;
-  for (; index < group.size(); index++) {
-   FamilyPlan existing = group.get(index);
-   if (value > existing.value() || (value == existing.value()
-     && plan.score().compareTo(existing.plan().score()) > 0)) {
-    break;
-   }
-  }
-  if (index < alternativesPerFamily) {
-   group.add(index, new FamilyPlan(value, plan));
-   if (group.size() > alternativesPerFamily) {
-    group.remove(group.size() - 1);
-   }
-  }
- }
-
- List<TurnPlan> select(List<TurnPlan> ranked, int limit) {
-  List<TurnPlan> result = new ArrayList<>();
-  var seen = new HashSet<TacticalPosition>();
-  for (var entry : families.entrySet()) {
-   for (FamilyPlan candidate : entry.getValue()) {
-    if (add(result, seen, candidate.plan(), entry.getKey(), limit)) {
-     break;
-    }
-   }
-  }
-  for (TurnPlan plan : ranked) {
-   add(result, seen, plan, PlanFamily.GENERAL, limit);
-  }
-  result.sort((first, second) -> second.score().compareTo(first.score()));
-  return result;
- }
-
- List<TurnPlan> extend(List<TurnPlan> ranked, int width, TurnPlan tradePrefix) {
-  TurnPlan withItem = leader(PlanFamily.ITEMS);
-  TurnPlan withoutItem = leader(PlanFamily.CONSERVATION);
-  boolean compareItems = width >= 5 && withItem != null && withoutItem != null;
-  int reserved = (compareItems ? 4 : 2) + (tradePrefix == null ? 0 : 1);
-  List<TurnPlan> result = new ArrayList<>(ranked.subList(0, Math.min(ranked.size(), Math.max(0, width - reserved))));
-  if (compareItems) {
-   if (!result.contains(withoutItem)) {
-    result.add(withoutItem);
-   }
-   if (!result.contains(withItem)) {
-    result.add(withItem);
-   }
-  }
-  for (PlanFamily family : List.of(PlanFamily.REMOVAL, PlanFamily.PROTECTION)) {
-   TurnPlan leader = leader(family);
-   if (leader != null && result.size() < width && !result.contains(leader)) {
-    result.add(leader);
-   }
-  }
-  if (tradePrefix != null && result.size() < width && !result.contains(tradePrefix)) {
-   result.add(tradePrefix);
-  }
-  for (TurnPlan plan : ranked) {
-   if (result.size() == width) {
-    break;
-   }
-   if (!result.contains(plan)) {
-    result.add(plan);
-   }
-  }
-  return result;
- }
-
- private TurnPlan leader(PlanFamily family) {
-  List<FamilyPlan> group = families.get(family);
-  return group == null ? null : group.get(0).plan();
- }
-
- private boolean add(List<TurnPlan> result, HashSet<TacticalPosition> seen, TurnPlan plan, PlanFamily family, int limit) {
-  if (result.size() < limit && seen.add(TacticalPosition.of(plan.end()))) {
-   result.add(new TurnPlan(plan.end(), plan.actions(), plan.score(), family));
-   return true;
-  }
-  return false;
- }
+final class CandidatePool{
+private final Initial initial;
+private final int alternativesPerFamily;
+private static final ThreatEvaluator THREATS= new ThreatEvaluator();
+private final EnumMap<PlanFamily,List<FamilyPlan>> families= new EnumMap<>(PlanFamily.class);
+private record FamilyPlan(int value,TurnPlan plan){}
+record Initial(GameState state,int threat,int guard,int development,int safety,boolean hasItem){
+Initial(GameState state,int safety){
+this(state,THREATS.boardThreat(state.enemy(),state.ally()),
+protection(state.ally(),state.enemy()),CandidatePool.development(state.ally()),safety,
+state.ally().hand.stream().anyMatch(card -> card.definition().type() !=CardType.CREATURE));
+}
+}
+CandidatePool(Initial initial,int alternativesPerFamily){
+this.initial= initial;
+this.alternativesPerFamily= alternativesPerFamily;
+}
+void offer(TurnPlan plan){
+if (plan.end().winner()==1){
+return;
+}
+PlayerState ally= plan.end().ally();
+PlayerState enemy= plan.end().enemy();
+GameState start= initial.state();
+int summoned= 0;
+boolean spentItem= false;
+for (var action : plan.actions()){
+summoned +=action.type()==ActionType.SUMMON ? 1 : 0;
+spentItem |=action.type()==ActionType.USE;
+}
+keep(PlanFamily.REMOVAL,initial.threat() - THREATS.boardThreat(enemy,start.ally()),plan);
+int safetyGain= plan.score().safety() - initial.safety();
+int guardGain= protection(ally,start.enemy()) - initial.guard();
+keep(PlanFamily.PROTECTION,64 * safetyGain + guardGain,plan);
+if (summoned > 0){
+keep(PlanFamily.DEVELOPMENT,4096 * summoned + development(ally) - initial.development(),plan);
+}
+keep(PlanFamily.PRESSURE,start.enemy().health - enemy.health,plan);
+if (initial.hasItem()){
+keep(spentItem ? PlanFamily.ITEMS : PlanFamily.CONSERVATION,1,plan);
+}
+}
+private static int protection(PlayerState side,PlayerState opponent){
+int value= 0;
+for (var creature : side.board){
+if (creature.has(Ability.GUARD)){
+value +=THREATS.guardValue(creature,side,opponent);
+}
+}
+return value;
+}
+private static int development(PlayerState side){
+int value= 0;
+for (var creature : side.board){
+value +=2 * creature.attack() + creature.defense();
+}
+return value;
+}
+private void keep(PlanFamily family,int value,TurnPlan plan){
+if (value <=0){
+return;
+}
+List<FamilyPlan> group= families.computeIfAbsent(family,ignored -> new ArrayList<>(alternativesPerFamily));
+int index= 0;
+for (;index < group.size();index++){
+FamilyPlan existing= group.get(index);
+if (value > existing.value() || (value==existing.value()
+&& plan.score().compareTo(existing.plan().score()) > 0)){
+break;
+}
+}
+if (index < alternativesPerFamily){
+group.add(index,new FamilyPlan(value,plan));
+if (group.size() > alternativesPerFamily){
+group.remove(group.size() - 1);
+}
+}
+}
+List<TurnPlan> select(List<TurnPlan> ranked,int limit){
+List<TurnPlan> result= new ArrayList<>();
+var seen= new HashSet<TacticalPosition>();
+for (var entry : families.entrySet()){
+for (FamilyPlan candidate : entry.getValue()){
+if (add(result,seen,candidate.plan(),entry.getKey(),limit)){
+break;
+}
+}
+}
+for (TurnPlan plan : ranked){
+add(result,seen,plan,PlanFamily.GENERAL,limit);
+}
+result.sort((first,second) -> second.score().compareTo(first.score()));
+return result;
+}
+List<TurnPlan> extend(List<TurnPlan> ranked,int width,TurnPlan tradePrefix){
+TurnPlan withItem= leader(PlanFamily.ITEMS);
+TurnPlan withoutItem= leader(PlanFamily.CONSERVATION);
+boolean compareItems= width >=5 && withItem !=null && withoutItem !=null;
+int reserved= (compareItems ? 4 : 2) + (tradePrefix==null ? 0 : 1);
+List<TurnPlan> result= new ArrayList<>(ranked.subList(0,Math.min(ranked.size(),Math.max(0,width - reserved))));
+if (compareItems){
+if (!result.contains(withoutItem)){
+result.add(withoutItem);
+}
+if (!result.contains(withItem)){
+result.add(withItem);
+}
+}
+for (PlanFamily family : List.of(PlanFamily.REMOVAL,PlanFamily.PROTECTION)){
+TurnPlan leader= leader(family);
+if (leader !=null && result.size() < width && !result.contains(leader)){
+result.add(leader);
+}
+}
+if (tradePrefix !=null && result.size() < width && !result.contains(tradePrefix)){
+result.add(tradePrefix);
+}
+for (TurnPlan plan : ranked){
+if (result.size()==width){
+break;
+}
+if (!result.contains(plan)){
+result.add(plan);
+}
+}
+return result;
+}
+private TurnPlan leader(PlanFamily family){
+List<FamilyPlan> group= families.get(family);
+return group==null ? null : group.get(0).plan();
+}
+private boolean add(List<TurnPlan> result,HashSet<TacticalPosition> seen,TurnPlan plan,PlanFamily family,int limit){
+if (result.size() < limit && seen.add(TacticalPosition.of(plan.end()))){
+result.add(new TurnPlan(plan.end(),plan.actions(),plan.score(),family));
+return true;
+}
+return false;
+}
 }
 
-final class CombatPlanner {
- public static final int MAX_DEPTH = 3;
- private static final int FINALISTS = 15;
- private static final int DECIMATE = 151;
- private final TurnSearch turnSearch = new TurnSearch();
- private final TurnTransition turns = new TurnTransition();
- private final OpponentModel hidden = new OpponentModel();
-
- public BattleDecision choose(GameState position, DraftState draft, SearchBudget budget) {
-  List<TurnPlan> plans;
-  long initialPhase = budget.splitPhase(3);
-  try {
-   plans = turnSearch.find(position, 7, FINALISTS, budget, 600, true);
-  } finally {
-   budget.restorePhase(initialPhase);
-  }
-  if (plans.size() == 1 && plans.get(0).actions().isEmpty()
-    && plans.get(0).score().outcome() == 0 && budget.truncatedTurns() > 0) {
-   plans = List.of(turnSearch.summonFallback(plans.get(0)));
-  }
-  if (plans.get(0).score().outcome() > 0) {
-   return decision(List.of(unprojected(plans.get(0))), budget);
-  }
-
-  plans = plans.stream().map(turnSearch::finishFreeAttacks).toList();
-  long developmentPhase = budget.splitPhase(12);
-  TurnPlan development;
-  try {
-   development = turnSearch.splitDevelopment(position, plans, budget);
-  } finally {
-   budget.restorePhase(developmentPhase);
-  }
-  if (development != null) {
-   plans = new ArrayList<>(plans);
-   plans.add(1, development);
-  }
-  for (TurnPlan plan : plans) {
-   TurnPlan alternative = turnSearch.preserveDrain(position, plan, budget);
-   if (alternative != null && plans.stream().noneMatch(existing ->
-     PositionKey.of(existing.end()).equals(PositionKey.of(alternative.end())))) {
-    plans = new ArrayList<>(plans);
-    plans.add(1, alternative);
-    break;
-   }
-  }
-  HiddenScenario visible = hidden.visible(position);
-  Set<Integer> waitingForPair = waitingForPair(position, draft);
-  List<PlanAssessment> assessments = new ArrayList<>(plans.size());
-  for (int index = 0; index < plans.size(); index++) {
-   TurnPlan plan = plans.get(index);
-   if (budget.expired()) {
-    assessments.add(unprojected(plan));
-    continue;
-   }
-   long phase = budget.splitPhase(plans.size() - index + (draft.picks() == 0 ? 0 : 2));
-   Projection projection;
-   try {
-    projection = project(plan, visible, budget, false);
-   } finally {
-    budget.restorePhase(phase);
-   }
-   assessments.add(assess(position, plan, projection, waitingForPair));
-  }
-
-  if (draft.picks() > 0 && !budget.expired()
-    && assessments.stream().allMatch(assessment -> assessment.depth() == MAX_DEPTH)) {
-   refineWithHiddenCards(assessments, hidden.sampled(position, draft), budget);
-  }
-  assessments.sort(this::compare);
-  return decision(assessments, budget);
- }
-
- private BattleDecision decision(List<PlanAssessment> assessments, SearchBudget budget) {
-  PlanAssessment chosen = assessments.get(0);
-  return new BattleDecision(chosen, List.copyOf(assessments), chosen.depth(),
-    budget.nodes(), budget.truncatedTurns(), budget.elapsedMillis(), budget.cutoff());
- }
-
- private PlanAssessment unprojected(TurnPlan plan) {
-  return new PlanAssessment(plan, plan.score(), List.of(), false, false, false, plan.score(), 1);
- }
-
- private record Projection(ScenarioResult result, CombatScore immediate, TacticalLethal.Status lethal, int depth,
-         int unansweredLosses) {}
-
- private Projection project(TurnPlan plan, HiddenScenario scenario, SearchBudget budget, boolean sampled) {
-  GameState end = scenario.prepare(plan.end());
-  TurnPlan root = new TurnPlan(end, plan.actions(), plan.score(), plan.family());
-  if (end.winner() >= 0) {
-   return new Projection(new ScenarioResult(scenario, new SearchLine(plan.score(), root, null)),
-     plan.score(), TacticalLethal.Status.IMPOSSIBLE, MAX_DEPTH, 0);
-  }
-  GameState response = turns.next(end, scenario.drawsForNext(end));
-  if (budget.expired() && response.winner() < 0) {
-   return new Projection(new ScenarioResult(scenario, new SearchLine(plan.score(), root, null)),
-     plan.score(), TacticalLethal.Status.INCONCLUSIVE, 1, 0);
-  }
-
-  long phase = budget.splitPhase(3);
-  TurnSearch.Result replies;
-  try {
-   replies = turnSearch.search(response, sampled ? 2 : 3, sampled ? 1 : 2, budget,
-     sampled ? 40 : 84, false);
-  } finally {
-   budget.restorePhase(phase);
-  }
-  TurnPlan worstImmediate = replies.plans().get(0);
-  int unansweredLosses = 0;
-  for (TurnPlan reply : replies.plans()) {
-   long lost = end.ally().board.stream().filter(CreatureState::summoned)
-     .filter(creature -> reply.end().ally().board.stream().noneMatch(c -> c.id() == creature.id())).count();
-   long traded = end.enemy().board.stream()
-     .filter(creature -> reply.end().enemy().board.stream().noneMatch(c -> c.id() == creature.id())).count();
-   unansweredLosses = Math.max(unansweredLosses, (int) (lost - traded));
-  }
-  SearchLine worst = null;
-  for (int index = 0; index < replies.plans().size(); index++) {
-   TurnPlan reply = replies.plans().get(index);
-   SearchLine line = new SearchLine(reply.score(), reply, null);
-   if (reply.end().winner() < 0) {
-    GameState nextTurn = turns.next(reply.end(), scenario.drawsForNext(reply.end()));
-    if (budget.expired() && nextTurn.winner() < 0) {
-     continue;
-    }
-    long replyPhase = budget.splitPhase(replies.plans().size() - index);
-    TurnPlan next;
-    try {
-     next = turnSearch.find(nextTurn, 2, 1, budget, sampled ? 32 : 60).get(0);
-    } finally {
-     budget.restorePhase(replyPhase);
-    }
-    line = new SearchLine(next.score(), reply, new SearchLine(next.score(), next, null));
-   }
-   if (worst == null || line.score().compareTo(worst.score()) < 0) {
-    worst = line;
-   }
-  }
-  int depth = MAX_DEPTH;
-  if (worst == null) {
-   depth = 2;
-   worst = new SearchLine(worstImmediate.score(), worstImmediate, null);
-  }
-  SearchLine line = new SearchLine(worst.score(), root, worst);
-  return new Projection(new ScenarioResult(scenario, line), worstImmediate.score(), replies.lethal(), depth,
-    unansweredLosses);
- }
-
- private PlanAssessment assess(GameState position, TurnPlan plan, Projection visible, Set<Integer> waitingForPair) {
-  CombatScore projected = visible.result().line().score();
-  CombatScore immediate = visible.immediate();
-  boolean lethal = visible.depth() >= 2 && immediate.outcome() < 0;
-  boolean earlyDecimate = usesDecimateEarly(position, plan);
-  if (lethal) {
-   projected = immediate;
-  } else if (projected.outcome() == 0) {
-   int immediateBoard = immediate.outcome() == 0 ? immediate.board() : plan.score().board();
-   int board = (2 * plan.score().board() + 3 * immediateBoard + 2 * projected.board()) / 7;
-   boolean alternativeSummon = position.ally().hand.stream().filter(card ->
-     card.definition().type() == CardType.CREATURE && card.definition().cost() <= position.ally().mana)
-     .limit(2).count() == 2;
-   projected = new CombatScore(0, 0, projected.safety(),
-     board - (alternativeSummon ? 7 * visible.unansweredLosses() + strandedMana(plan) : 0)
-       - tacticalCost(position, plan, waitingForPair), projected.pressure());
-  }
-  return new PlanAssessment(plan, projected, List.of(visible.result()), lethal,
-    visible.lethal() == TacticalLethal.Status.INCONCLUSIVE, earlyDecimate, immediate, visible.depth());
- }
-
- private int strandedMana(TurnPlan plan) {
-  PlayerState end = plan.end().ally();
-  if (end.mana == 0 || plan.actions().stream().filter(action -> action.type() != ActionType.ATTACK).count() != 1
-    || plan.actions().stream().noneMatch(action -> action.type() == ActionType.SUMMON)
-    || end.hand.stream().anyMatch(card -> card.definition().cost() > 0
-      && card.definition().cost() <= end.mana)) {
-   return 0;
-  }
-  return Math.min(2, end.mana);
- }
-
- private void refineWithHiddenCards(List<PlanAssessment> assessments, HiddenScenario scenario, SearchBudget budget) {
-  List<PlanAssessment> refined = new ArrayList<>(assessments.size());
-  for (int index = 0; index < assessments.size(); index++) {
-   PlanAssessment visible = assessments.get(index);
-   if (visible.score().outcome() != 0) {
-    refined.add(visible);
-    continue;
-   }
-   if (budget.expired()) {
-    return;
-   }
-   long phase = budget.splitPhase(assessments.size() - index);
-   Projection sample;
-   try {
-    sample = project(visible.plan(), scenario, budget, true);
-   } finally {
-    budget.restorePhase(phase);
-   }
-   if (sample.depth() < MAX_DEPTH) {
-    return;
-   }
-   CombatScore score = visible.score();
-   CombatScore seen = sample.result().line().score();
-   int board = score.board();
-   if (seen.outcome() < 0) {
-    board -= 16;
-   } else if (seen.outcome() == 0) {
-    int visibleBoard = visible.scenarios().get(0).line().score().board();
-    board += Math.max(-12, Math.min(8, (seen.board() - visibleBoard) / 4));
-   }
-   var blended = new CombatScore(0, 0, score.safety(), board, score.pressure());
-   refined.add(new PlanAssessment(visible.plan(), blended, List.of(visible.scenarios().get(0), sample.result()),
-     visible.firstReplyLethal(), visible.lethalInconclusive(), visible.earlyDecimate(),
-     visible.visibleReply(), visible.depth()));
-  }
-  assessments.clear();
-  assessments.addAll(refined);
- }
-
- private int compare(PlanAssessment first, PlanAssessment second) {
-  int proven = Boolean.compare(first.firstReplyLethal(), second.firstReplyLethal());
-  if (proven != 0) {
-   return proven;
-  }
-  int depth = Integer.compare(second.depth(), first.depth());
-  if (depth != 0) {
-   return depth;
-  }
-  if (first.score().outcome() >= 0 && second.score().outcome() >= 0) {
-   int safety = Integer.compare(second.score().safety(), first.score().safety());
-   if (safety != 0) {
-    return safety;
-   }
-   int reserve = Boolean.compare(first.earlyDecimate(), second.earlyDecimate());
-   if (reserve != 0) {
-    return reserve;
-   }
-  }
-  int score = second.score().compareTo(first.score());
-  if (score != 0) {
-   return score;
-  }
-  int certainty = Boolean.compare(first.lethalInconclusive(), second.lethalInconclusive());
-  return certainty != 0 ? certainty : second.plan().score().compareTo(first.plan().score());
- }
-
- private Set<Integer> waitingForPair(GameState position, DraftState draft) {
-  if (draft.picks() == 0) {
-   return Set.of();
-  }
-  List<CardDefinition> remaining = position.ally().deck == 0 ? List.of() : draft.remainingDeck();
-  var waiting = new HashSet<Integer>();
-  for (var instance : position.ally().hand) {
-   var card = instance.definition();
-   boolean green = card.type() == CardType.GREEN;
-   boolean available = position.ally().hand.stream().anyMatch(other -> green
-     ? DraftEvaluator.greenSynergy(other.definition(), card) > 0
-     : DraftEvaluator.greenSynergy(card, other.definition()) > 0);
-   if ((green && available) || (!available && remaining.stream().anyMatch(partner -> green
-     ? DraftEvaluator.greenSynergy(partner, card) > 0
-     : DraftEvaluator.greenSynergy(card, partner) > 0))) {
-    waiting.add(instance.id());
-   }
-  }
-  return waiting;
- }
-
- private int tacticalCost(GameState position, TurnPlan plan, Set<Integer> waitingForPair) {
-  int cost = 0;
-  boolean develops = plan.actions().stream().anyMatch(action -> action.type() == ActionType.SUMMON);
-  boolean canDevelop = position.ally().board.size() < PlayerState.BOARD_LIMIT
-    && position.ally().hand.stream().anyMatch(card -> card.definition().type() == CardType.CREATURE
-      && card.definition().cost() <= position.ally().mana);
-  for (Action action : plan.actions()) {
-   if (action.type() == ActionType.SUMMON) {
-    var summoned = position.ally().card(action.source()).definition();
-    if (summoned.has(Ability.LETHAL) && plan.end().ally().board.stream().anyMatch(target ->
-      target.id() == action.source() && !target.attacked() && !target.has(Ability.CHARGE)
-        && !target.has(Ability.WARD)
-        && (!plan.end().ally().hasGuard() || target.has(Ability.GUARD))
-        && plan.end().enemy().board.stream().anyMatch(enemy -> enemy.attack() <= 2
-          && enemy.defense() <= 2 && enemy.attack() >= target.defense())
-        && target.attack() > 0 && plan.end().enemy().board.stream().anyMatch(enemy ->
-          enemy.defense() > target.attack() && !enemy.has(Ability.WARD)))
-      && plan.end().ally().hand.stream().anyMatch(card -> card.definition().type() == CardType.CREATURE
-        && Math.abs(card.definition().cost() - summoned.cost()) <= 1
-        && card.definition().cost() <= position.ally().mana
-        && !card.definition().has(Ability.LETHAL))) {
-     cost += 14;
-    }
-    if (summoned.has(Ability.CHARGE) && plan.end().ally().hand.stream().anyMatch(alternative ->
-      alternative.definition().type() == CardType.CREATURE
-      && !alternative.definition().has(Ability.CHARGE)
-      && alternative.definition().cost() <= summoned.cost())
-      && plan.actions().stream().noneMatch(hit -> hit.type() == ActionType.ATTACK
-       && hit.source() == action.source() && hit.target() != Action.HERO
-       && plan.end().enemy().board.stream().noneMatch(target -> target.id() == hit.target()))) {
-     cost += 6;
-    }
-   }
-   if ((action.type() == ActionType.SUMMON || action.type() == ActionType.USE)
-     && waitingForPair.contains(action.source())) {
-    var card = position.ally().card(action.source()).definition();
-    boolean completesPair = false;
-    if (card.type() == CardType.GREEN) {
-     for (var target : position.ally().board) {
-      if (target.id() == action.target() && DraftEvaluator.greenSynergy(
-        target.attack(), target.defense(), target.abilities(), card) > 0) {
-       completesPair = true;
-       break;
-      }
-     }
-     completesPair |= position.ally().hand.stream().anyMatch(target ->
-       target.id() == action.target() && DraftEvaluator.greenSynergy(target.definition(), card) > 0);
-    }
-    if (!completesPair) {
-     cost += 5;
-    }
-   }
-   if (action.type() == ActionType.ATTACK && action.target() != Action.HERO
-     && position.ally().board.size() < PlayerState.BOARD_LIMIT) {
-    cost += sacrificeCost(position, plan.end(), action);
-   }
-   if (action.type() != ActionType.USE || action.target() == Action.HERO) {
-    continue;
-   }
-   var item = position.ally().card(action.source()).definition();
-   if (item.type() == CardType.GREEN) {
-    if (item.has(Ability.DRAIN) || item.has(Ability.BREAKTHROUGH)) {
-     for (CreatureState target : plan.end().ally().board) {
-      if (target.id() == action.target()) {
-       int baseAttack = target.attack() - item.attack();
-       if ((canDevelop && !develops) || plan.end().ally().hand.stream().anyMatch(card ->
-         card.definition().type() == CardType.CREATURE && card.definition().attack() >= 5)) {
-        cost += 8 * Math.max(0, 5 - baseAttack);
-       }
-       break;
-      }
-     }
-    }
-    continue;
-   }
-   CreatureState target = position.enemy().creature(action.target());
-   if (item.type() == CardType.RED && item.number() != DECIMATE && item.defense() < 0 && !develops && canDevelop
-     && position.ally().health >= 20 && target.attack() <= 2
-     && !target.has(Ability.LETHAL) && !target.has(Ability.DRAIN)) {
-    cost += 6;
-   }
-  }
-  return cost;
- }
-
- private boolean usesDecimateEarly(GameState position, TurnPlan plan) {
-  for (Action action : plan.actions()) {
-   if (action.type() == ActionType.USE && action.target() != Action.HERO
-     && position.ally().card(action.source()).definition().number() == DECIMATE) {
-    CreatureState target = position.enemy().creature(action.target());
-    if (target.cost() < 6 || cleanAlternative(position, target)) {
-     return true;
-    }
-   }
-  }
-  return false;
- }
-
- private int sacrificeCost(GameState start, GameState end, Action action) {
-  if (end.ally().board.stream().anyMatch(creature -> creature.id() == action.source())
-    || end.enemy().board.stream().noneMatch(creature -> creature.id() == action.target())
-    || start.enemy().creature(action.target()).has(Ability.WARD)) {
-   return 0;
-  }
-  for (CreatureState attacker : start.ally().board) {
-   if (attacker.id() == action.source() && !attacker.has(Ability.DRAIN)
-     && !attacker.has(Ability.BREAKTHROUGH)) {
-    return Math.min(8, attacker.attack() + attacker.defense() + 1);
-   }
-  }
-  return 0;
- }
-
- private boolean cleanAlternative(GameState position, CreatureState target) {
-  if (target.has(Ability.WARD) || (!target.has(Ability.GUARD) && position.enemy().hasGuard())) {
-   return false;
-  }
-  if (position.ally().board.size() < PlayerState.BOARD_LIMIT
-    && position.ally().hand.stream().anyMatch(instance -> {
-     var card = instance.definition();
-     return card.type() == CardType.CREATURE && card.cost() <= position.ally().mana
-       && card.attack() > 0 && card.has(Ability.CHARGE) && card.has(Ability.LETHAL);
-    })) {
-   return true;
-  }
-  return position.ally().board.stream().anyMatch(creature -> creature.ready() && creature.attack() > 0
-    && (creature.has(Ability.LETHAL)
-     || (creature.attack() >= target.defense()
-      && (creature.has(Ability.WARD) || (target.attack() < creature.defense()
-       && (target.attack() == 0 || !target.has(Ability.LETHAL)))))));
- }
+final class CombatPlanner{
+public static final int MAX_DEPTH= 3;
+private static final int FINALISTS= 15;
+private static final int DEEP_FINALISTS= 6;
+private static final int DECIMATE= 151;
+private final TurnSearch turnSearch= new TurnSearch();
+private final TurnTransition turns= new TurnTransition();
+private final ThreatEvaluator threats= new ThreatEvaluator();
+private final OpponentModel hidden= new OpponentModel();
+public BattleDecision choose(GameState position,DraftState draft,SearchBudget budget){
+List<TurnPlan> plans;
+long initialPhase= budget.splitPhase(3);
+try{
+plans= turnSearch.find(position,7,FINALISTS,budget,600,true);
+} finally{
+budget.restorePhase(initialPhase);
+}
+if (plans.size()==1 && plans.get(0).actions().isEmpty()
+&& plans.get(0).score().outcome()==0 && budget.truncatedTurns() > 0){
+plans= List.of(turnSearch.summonFallback(plans.get(0)));
+}
+if (plans.get(0).score().outcome() > 0){
+TurnPlan win= turnSearch.keepIdleChargesInHand(position,plans.get(0));
+if (win.end().winner()==position.active()){
+return decision(List.of(unprojected(win)),budget,"");
+}
+}
+plans= plans.stream().map(turnSearch::finishFreeAttacks).toList();
+long developmentPhase= budget.splitPhase(12);
+TurnPlan development;
+try{
+development= turnSearch.splitDevelopment(position,plans,budget);
+} finally{
+budget.restorePhase(developmentPhase);
+}
+if (development !=null){
+plans= new ArrayList<>(plans);
+plans.add(1,development);
+}
+for (TurnPlan plan : plans){
+TurnPlan alternative= turnSearch.preserveDrain(position,plan,budget);
+if (alternative !=null && plans.stream().noneMatch(existing ->
+PositionKey.of(existing.end()).equals(PositionKey.of(alternative.end())))){
+plans= new ArrayList<>(plans);
+plans.add(1,alternative);
+break;
+}
+}
+List<TurnPlan> reserved= plans.stream().map(plan -> turnSearch.keepIdleChargesInHand(position,plan))
+.map(plan -> turnSearch.stripLargeWard(position,plan)).toList();
+if (!reserved.equals(plans)){
+Set<List<Action>> distinct= new HashSet<>();
+plans= reserved.stream().filter(plan -> distinct.add(plan.actions())).toList();
+}
+for (TurnPlan plan : plans){
+if (plan.score().outcome() > 0){
+return decision(List.of(unprojected(plan)),budget,"");
+}
+}
+long tradePhase= budget.splitPhase(8);
+List<TurnPlan> trades;
+try{
+trades= turnSearch.freeChargeTrades(plans,budget);
+if (!trades.isEmpty()){
+Set<PositionKey> positions= new HashSet<>();
+plans.forEach(plan -> positions.add(PositionKey.of(plan.end())));
+List<TurnPlan> expanded= new ArrayList<>(plans);
+trades.stream().filter(plan -> positions.add(PositionKey.of(plan.end())))
+.forEach(plan -> expanded.add(1,plan));
+plans= expanded;
+}
+} finally{
+budget.restorePhase(tradePhase);
+}
+HiddenScenario visible= hidden.visible(position);
+Set<Integer> waitingForPair= waitingForPair(position,draft);
+List<PlanAssessment> assessments= new ArrayList<>(plans.size());
+var visibleReplies= new IdentityHashMap<TurnPlan,Replies>();
+long visiblePhase= budget.splitPhase(2);
+try{
+for (int index= 0;index < plans.size();index++){
+TurnPlan plan= plans.get(index);
+if (budget.expired()){
+assessments.add(unprojected(plan));
+continue;
+}
+long phase= budget.splitPhase(plans.size() - index);
+Projection projection;
+try{
+Replies replies= screen(plan,visible,budget,48,64);
+visibleReplies.put(plan,replies);
+projection= project(replies,budget,false,false);
+} finally{
+budget.restorePhase(phase);
+}
+assessments.add(assess(position,plan,projection,waitingForPair));
+}
+} finally{
+budget.restorePhase(visiblePhase);
+}
+assessments.sort(this::compare);
+var shortlist= new ArrayList<>(assessments.stream()
+.filter(plan -> plan.depth() >=2 && !plan.firstReplyLethal() && plan.score().outcome()==0)
+.limit(DEEP_FINALISTS).toList());
+if (shortlist.size()==DEEP_FINALISTS && shortlist.stream().noneMatch(this::protects)){
+assessments.stream().filter(plan -> plan.depth() >=2 && !plan.firstReplyLethal()
+&& plan.score().outcome()==0 && protects(plan)).findFirst()
+.ifPresent(plan -> shortlist.set(DEEP_FINALISTS - 1,plan));
+}
+for (TurnPlan trade : trades){
+if (shortlist.size() < DEEP_FINALISTS || shortlist.stream().anyMatch(plan -> plan.plan()==trade)){
+continue;
+}
+for (PlanAssessment assessment : assessments){
+if (assessment.plan()==trade && assessment.depth() >=2 && assessment.score().outcome()==0
+&& !assessment.firstReplyLethal()){
+for (int slot= shortlist.size() - 1;slot >=0;slot--){
+PlanAssessment replaced= shortlist.get(slot);
+if (!protects(replaced) && !trades.contains(replaced.plan())){
+shortlist.set(slot,assessment);
+break;
+}
+}
+break;
+}
+}
+}
+for (int index= 0;index < shortlist.size() && !budget.expired();index++){
+PlanAssessment candidate= shortlist.get(index);
+long phase= budget.splitPhase(shortlist.size() - index + (draft.picks() > 0 ? 2 : 0));
+try{
+Replies replies= visibleReplies.get(candidate.plan());
+if (candidate.lethalInconclusive() || replies.search().truncated()){
+long retryPhase= budget.splitPhase(2);
+try{
+Replies retry= screen(candidate.plan(),visible,budget,84,192);
+if (retry.search().lethal()==TacticalLethal.Status.FOUND
+|| (candidate.lethalInconclusive()
+&& retry.search().lethal()==TacticalLethal.Status.IMPOSSIBLE)
+|| !retry.search().truncated()
+|| retry.search().plans().get(0).score().compareTo(
+replies.search().plans().get(0).score()) < 0){
+replies= retry;
+}
+} finally{
+budget.restorePhase(retryPhase);
+}
+}
+Projection projection= project(replies,budget,true,true);
+assessments.set(assessments.indexOf(candidate),
+assess(position,candidate.plan(),projection,waitingForPair));
+} finally{
+budget.restorePhase(phase);
+}
+}
+assessments.sort(this::compare);
+String hiddenComparison= "";
+if (draft.picks() > 0 && !budget.expired()){
+hiddenComparison= refineWithHiddenCards(assessments,hidden.sampled(position,draft),budget,
+position.ally().health <=12 ? 4 : 3);
+}
+return decision(assessments,budget,hiddenComparison);
+}
+private boolean protects(PlanAssessment plan){
+return plan.plan().family()==PlanFamily.PROTECTION;
+}
+private BattleDecision decision(List<PlanAssessment> assessments,SearchBudget budget,
+String hiddenComparison){
+PlanAssessment chosen= assessments.get(0);
+return new BattleDecision(chosen,List.copyOf(assessments),chosen.depth(),
+budget.nodes(),budget.truncations(),budget.elapsedMillis(),budget.cutoff(),hiddenComparison);
+}
+private PlanAssessment unprojected(TurnPlan plan){
+return new PlanAssessment(plan,plan.score(),List.of(),false,plan.end().winner() < 0,false,plan.score(),1,
+plan.score().board(),0,-1);
+}
+private record Projection(ScenarioResult result,CombatScore immediate,TacticalLethal.Status lethal,int depth,
+int unansweredLosses,int cheapLoss){}
+private record Replies(HiddenScenario scenario,TurnPlan root,TurnSearch.Result search){}
+private Replies screen(TurnPlan plan,HiddenScenario scenario,SearchBudget budget,
+int allowance,int lethalAllowance){
+GameState end= scenario.prepare(plan.end());
+TurnPlan root= new TurnPlan(end,plan.actions(),plan.score(),plan.family());
+GameState response= end.winner() >=0 ? end : turns.next(end,scenario.drawsForNext(end));
+return new Replies(scenario,root,
+turnSearch.search(response,3,2,budget,allowance,false,lethalAllowance));
+}
+private Projection project(Replies screened,SearchBudget budget,boolean deepen,boolean cheapTrade){
+HiddenScenario scenario= screened.scenario();
+TurnPlan root= screened.root();
+GameState end= root.end();
+TurnSearch.Result replies= screened.search();
+List<TurnPlan> alternatives= replies.plans();
+int cheapLoss= 0;
+if (cheapTrade && alternatives.get(0).score().outcome()==0 && !budget.expired()){
+long phase= budget.splitPhase(4);
+try{
+GameState response= turns.next(end,scenario.drawsForNext(end));
+TurnPlan trade= turnSearch.cheapKnockout(response,budget);
+if (trade !=null){
+for (Action attack : trade.actions()){
+if (attack.target() !=Action.HERO){
+cheapLoss= response.defender().creature(attack.target()).attack()
+- response.actor().creature(attack.source()).attack();
+}
+}
+PositionKey key= PositionKey.of(trade.end());
+if (alternatives.stream().noneMatch(reply -> key.equals(PositionKey.of(reply.end())))){
+alternatives= new ArrayList<>(alternatives);
+alternatives.add(0,trade);
+}
+}
+} finally{
+budget.restorePhase(phase);
+}
+}
+TurnPlan worstImmediate= alternatives.stream().min((a,b) -> a.score().compareTo(b.score())).orElseThrow();
+int unansweredLosses= 0;
+for (TurnPlan reply : alternatives){
+long lost= end.ally().board.stream().filter(CreatureState::summoned)
+.filter(creature -> reply.end().ally().board.stream().noneMatch(c -> c.id()==creature.id())).count();
+long traded= end.enemy().board.stream()
+.filter(creature -> reply.end().enemy().board.stream().noneMatch(c -> c.id()==creature.id())).count();
+unansweredLosses= Math.max(unansweredLosses,(int) (lost - traded));
+}
+SearchLine worst= null;
+boolean complete= deepen;
+for (int index= 0;deepen && index < alternatives.size();index++){
+TurnPlan reply= alternatives.get(index);
+SearchLine line= new SearchLine(reply.score(),reply,null);
+if (reply.end().winner() < 0){
+GameState nextTurn= turns.next(reply.end(),scenario.drawsForNext(reply.end()));
+if (budget.expired() && nextTurn.winner() < 0){
+complete= false;
+break;
+}
+long replyPhase= budget.splitPhase(alternatives.size() - index);
+TurnPlan next;
+try{
+next= turnSearch.find(nextTurn,2,1,budget,60).get(0);
+} finally{
+budget.restorePhase(replyPhase);
+}
+line= new SearchLine(next.score(),reply,new SearchLine(next.score(),next,null));
+}
+if (worst==null || line.score().compareTo(worst.score()) < 0){
+worst= line;
+}
+}
+int depth= 2;
+if (complete || worstImmediate.end().winner() >=0){
+depth= MAX_DEPTH;
+}
+if (!complete || worst==null){
+worst= new SearchLine(worstImmediate.score(),worstImmediate,null);
+}
+SearchLine line= new SearchLine(worst.score(),root,worst);
+return new Projection(new ScenarioResult(scenario,line),worstImmediate.score(),replies.lethal(),depth,
+unansweredLosses,cheapLoss);
+}
+private PlanAssessment assess(GameState position,TurnPlan plan,Projection visible,Set<Integer> waitingForPair){
+CombatScore projected= visible.result().line().score();
+CombatScore immediate= visible.immediate();
+boolean lethal= visible.depth() >=2 && immediate.outcome() < 0;
+boolean earlyDecimate= usesDecimateEarly(position,plan);
+GameState end= plan.end();
+int faceHealth= Math.max(0,end.ally().health - threats.nextAttack(end.enemy(),end.ally()));
+int boardPenalty= 0;
+if (lethal){
+projected= immediate;
+} else if (projected.outcome()==0){
+int immediateBoard= immediate.outcome()==0 ? immediate.board() : plan.score().board();
+int board= (2 * plan.score().board() + 3 * immediateBoard + 2 * projected.board()) / 7;
+boolean alternativeSummon= position.ally().hand.stream().filter(card ->
+card.definition().type()==CardType.CREATURE && card.definition().cost() <=position.ally().mana)
+.limit(2).count()==2;
+boardPenalty= (alternativeSummon ? 7 * visible.unansweredLosses() + strandedMana(plan) : 0)
++ tacticalCost(position,plan,waitingForPair) + visible.cheapLoss();
+int safety= Math.min(projected.safety(),faceHealth <=6 ? -2 : faceHealth <=9 ? -1 : 0);
+projected= new CombatScore(0,0,safety,board - boardPenalty,projected.pressure());
+}
+return new PlanAssessment(plan,projected,List.of(visible.result()),lethal,
+visible.lethal()==TacticalLethal.Status.INCONCLUSIVE,earlyDecimate,immediate,visible.depth(),
+projected.board(),boardPenalty,faceHealth);
+}
+private int strandedMana(TurnPlan plan){
+PlayerState end= plan.end().ally();
+if (end.mana==0 || plan.actions().stream().filter(action -> action.type() !=ActionType.ATTACK).count() !=1
+|| plan.actions().stream().noneMatch(action -> action.type()==ActionType.SUMMON)
+|| end.hand.stream().anyMatch(card -> card.definition().cost() > 0
+&& card.definition().cost() <=end.mana)){
+return 0;
+}
+return Math.min(2,end.mana);
+}
+private String refineWithHiddenCards(List<PlanAssessment> assessments,HiddenScenario scenario,
+SearchBudget budget,int maxCandidates){
+int count= 0;
+while (count < Math.min(maxCandidates,assessments.size())){
+PlanAssessment plan= assessments.get(count);
+if (plan.score().outcome() !=0 || plan.depth() < 2){
+break;
+}
+count++;
+}
+if (count < 2){
+return "";
+}
+List<PlanAssessment> adjusted= new ArrayList<>(count);
+for (int index= 0;index < count && !budget.expired();index++){
+PlanAssessment visible= assessments.get(index);
+long phase= budget.splitPhase(count - index);
+Projection sample;
+try{
+Replies replies= screen(visible.plan(),scenario,budget,40,96);
+if (budget.expired() && replies.search().lethal() !=TacticalLethal.Status.FOUND){
+break;
+}
+sample= project(replies,budget,visible.depth()==MAX_DEPTH,false);
+} finally{
+budget.restorePhase(phase);
+}
+CombatScore score= visible.score();
+CombatScore seen= sample.result().line().score();
+int board= score.board();
+if (seen.outcome() < 0){
+board -=16;
+} else if (seen.outcome()==0){
+int visibleBoard= sample.depth()==MAX_DEPTH
+? visible.scenarios().get(0).line().score().board() : visible.visibleReply().board();
+board +=Math.max(-12,Math.min(8,(seen.board() - visibleBoard) / 4));
+}
+var blended= new CombatScore(0,0,score.safety(),board,score.pressure());
+adjusted.add(new PlanAssessment(visible.plan(),blended,List.of(visible.scenarios().get(0),sample.result()),
+visible.firstReplyLethal(),visible.lethalInconclusive(),visible.earlyDecimate(),
+visible.visibleReply(),visible.depth(),visible.visibleBoard(),visible.boardPenalty(),visible.faceHealth()));
+}
+if (adjusted.size() < count){
+return "incomplete (" + adjusted.size() + "/" + count + ", classement visible)";
+}
+adjusted.sort(this::compare);
+assessments.subList(0,count).clear();
+assessments.addAll(0,adjusted);
+return "comparee (" + count + "/" + count + ", classement ajuste)";
+}
+private int compare(PlanAssessment first,PlanAssessment second){
+int proven= Boolean.compare(first.firstReplyLethal(),second.firstReplyLethal());
+if (proven !=0){
+return proven;
+}
+int depth= Boolean.compare(first.depth() < 2,second.depth() < 2);
+if (depth !=0){
+return depth;
+}
+if (first.score().outcome() >=0 && second.score().outcome() >=0){
+int safety= Integer.compare(second.score().safety(),first.score().safety());
+if (safety !=0){
+return safety;
+}
+int reserve= Boolean.compare(first.earlyDecimate(),second.earlyDecimate());
+if (reserve !=0){
+return reserve;
+}
+}
+int score= second.score().compareTo(first.score());
+if (score !=0){
+return score;
+}
+int certainty= Boolean.compare(first.lethalInconclusive(),second.lethalInconclusive());
+return certainty !=0 ? certainty : second.plan().score().compareTo(first.plan().score());
+}
+private Set<Integer> waitingForPair(GameState position,DraftState draft){
+if (draft.picks()==0){
+return Set.of();
+}
+List<CardDefinition> remaining= position.ally().deck==0 ? List.of() : draft.remainingDeck();
+var waiting= new HashSet<Integer>();
+for (var instance : position.ally().hand){
+var card= instance.definition();
+boolean green= card.type()==CardType.GREEN;
+boolean available= position.ally().hand.stream().anyMatch(other -> green
+? DraftEvaluator.greenSynergy(other.definition(),card) > 0
+: DraftEvaluator.greenSynergy(card,other.definition()) > 0);
+if ((green && available) || (!available && remaining.stream().anyMatch(partner -> green
+? DraftEvaluator.greenSynergy(partner,card) > 0
+: DraftEvaluator.greenSynergy(card,partner) > 0))){
+waiting.add(instance.id());
+}
+}
+return waiting;
+}
+private int tacticalCost(GameState position,TurnPlan plan,Set<Integer> waitingForPair){
+int cost= 0;
+boolean develops= plan.actions().stream().anyMatch(action -> action.type()==ActionType.SUMMON);
+boolean canDevelop= position.ally().board.size() < PlayerState.BOARD_LIMIT
+&& position.ally().hand.stream().anyMatch(card -> card.definition().type()==CardType.CREATURE
+&& card.definition().cost() <=position.ally().mana);
+for (Action action : plan.actions()){
+if (action.type()==ActionType.SUMMON){
+var summoned= position.ally().card(action.source()).definition();
+if (summoned.has(Ability.LETHAL) && plan.end().ally().board.stream().anyMatch(target ->
+target.id()==action.source() && !target.attacked() && !target.has(Ability.CHARGE)
+&& !target.has(Ability.WARD)
+&& (!plan.end().ally().hasGuard() || target.has(Ability.GUARD))
+&& plan.end().enemy().board.stream().anyMatch(enemy -> enemy.attack() <=2
+&& enemy.defense() <=2 && enemy.attack() >=target.defense())
+&& target.attack() > 0 && plan.end().enemy().board.stream().anyMatch(enemy ->
+enemy.defense() > target.attack() && !enemy.has(Ability.WARD)))
+&& plan.end().ally().hand.stream().anyMatch(card -> card.definition().type()==CardType.CREATURE
+&& Math.abs(card.definition().cost() - summoned.cost()) <=1
+&& card.definition().cost() <=position.ally().mana
+&& !card.definition().has(Ability.LETHAL))){
+cost +=14;
+}
+if (summoned.has(Ability.CHARGE) && plan.end().ally().hand.stream().anyMatch(alternative ->
+alternative.definition().type()==CardType.CREATURE
+&& !alternative.definition().has(Ability.CHARGE)
+&& alternative.definition().cost() <=summoned.cost())
+&& plan.actions().stream().noneMatch(hit -> hit.type()==ActionType.ATTACK
+&& hit.source()==action.source() && hit.target() !=Action.HERO
+&& plan.end().enemy().board.stream().noneMatch(target -> target.id()==hit.target()))){
+cost +=6;
+}
+}
+if ((action.type()==ActionType.SUMMON || action.type()==ActionType.USE)
+&& waitingForPair.contains(action.source())){
+var card= position.ally().card(action.source()).definition();
+boolean completesPair= false;
+if (card.type()==CardType.GREEN){
+for (var target : position.ally().board){
+if (target.id()==action.target() && DraftEvaluator.greenSynergy(
+target.attack(),target.defense(),target.abilities(),card) > 0){
+completesPair= true;
+break;
+}
+}
+completesPair |=position.ally().hand.stream().anyMatch(target ->
+target.id()==action.target() && DraftEvaluator.greenSynergy(target.definition(),card) > 0);
+}
+if (!completesPair){
+cost +=5;
+}
+}
+if (action.type()==ActionType.ATTACK && action.target() !=Action.HERO
+&& position.ally().board.size() < PlayerState.BOARD_LIMIT){
+cost +=sacrificeCost(position,plan.end(),action);
+}
+if (action.type() !=ActionType.USE || action.target()==Action.HERO){
+continue;
+}
+var item= position.ally().card(action.source()).definition();
+if (item.type()==CardType.GREEN){
+if (item.has(Ability.DRAIN) || item.has(Ability.BREAKTHROUGH)){
+for (CreatureState target : plan.end().ally().board){
+if (target.id()==action.target()){
+int baseAttack= target.attack() - item.attack();
+if ((canDevelop && !develops) || plan.end().ally().hand.stream().anyMatch(card ->
+card.definition().type()==CardType.CREATURE && card.definition().attack() >=5)){
+cost +=8 * Math.max(0,5 - baseAttack);
+}
+break;
+}
+}
+}
+continue;
+}
+CreatureState target= position.enemy().creature(action.target());
+if (item.type()==CardType.RED && item.number() !=DECIMATE && item.defense() < 0 && !develops && canDevelop
+&& position.ally().health >=20 && target.attack() <=2
+&& !target.has(Ability.LETHAL) && !target.has(Ability.DRAIN)){
+cost +=6;
+}
+}
+return cost;
+}
+private boolean usesDecimateEarly(GameState position,TurnPlan plan){
+for (Action action : plan.actions()){
+if (action.type()==ActionType.USE && action.target() !=Action.HERO
+&& position.ally().card(action.source()).definition().number()==DECIMATE){
+CreatureState target= position.enemy().creature(action.target());
+if (target.cost() < 6 || cleanAlternative(position,target)){
+return true;
+}
+}
+}
+return false;
+}
+private int sacrificeCost(GameState start,GameState end,Action action){
+if (end.ally().board.stream().anyMatch(creature -> creature.id()==action.source())
+|| end.enemy().board.stream().noneMatch(creature -> creature.id()==action.target())
+|| start.enemy().creature(action.target()).has(Ability.WARD)){
+return 0;
+}
+for (CreatureState attacker : start.ally().board){
+if (attacker.id()==action.source() && !attacker.has(Ability.DRAIN)
+&& !attacker.has(Ability.BREAKTHROUGH)){
+return Math.min(8,attacker.attack() + attacker.defense() + 1);
+}
+}
+return 0;
+}
+private boolean cleanAlternative(GameState position,CreatureState target){
+if (target.has(Ability.WARD) || (!target.has(Ability.GUARD) && position.enemy().hasGuard())){
+return false;
+}
+if (position.ally().board.size() < PlayerState.BOARD_LIMIT
+&& position.ally().hand.stream().anyMatch(instance ->{
+var card= instance.definition();
+return card.type()==CardType.CREATURE && card.cost() <=position.ally().mana
+&& card.attack() > 0 && card.has(Ability.CHARGE) && card.has(Ability.LETHAL);
+})){
+return true;
+}
+return position.ally().board.stream().anyMatch(creature -> creature.ready() && creature.attack() > 0
+&& (creature.has(Ability.LETHAL)
+|| (creature.attack() >=target.defense()
+&& (creature.has(Ability.WARD) || (target.attack() < creature.defense()
+&& (target.attack()==0 || !target.has(Ability.LETHAL)))))));
+}
 }
 
-record HiddenScenario(String label, List<CardDefinition> enemyHand, List<CardDefinition> allyDeck,
-        List<CardDefinition> enemyDeck, int initialAllyDeck, int initialEnemyDeck) {
- public GameState prepare(GameState root) {
-  if (enemyHand.isEmpty()) {
-   return root;
-  }
-  GameState copy = root.copy();
-  PlayerState enemy = copy.enemy();
-  int count = Math.min(enemy.hiddenHand, enemyHand.size());
-  for (int i = 0; i < count; i++) {
-   enemy.hand.add(new CardInstance(-100 - i, enemyHand.get(i)));
-  }
-  enemy.hiddenHand -= count;
-  return copy;
- }
-
- public List<CardDefinition> drawsForNext(GameState current) {
-  boolean ally = current.active() == 1;
-  List<CardDefinition> cards = ally ? allyDeck : enemyDeck;
-  int from = (ally ? initialAllyDeck : initialEnemyDeck) - current.defender().deck;
-  return from >= cards.size() ? List.of() : cards.subList(from, cards.size());
- }
+record HiddenScenario(String label,List<CardDefinition> enemyHand,List<CardDefinition> allyDeck,
+List<CardDefinition> enemyDeck,int initialAllyDeck,int initialEnemyDeck){
+public GameState prepare(GameState root){
+if (enemyHand.isEmpty()){
+return root;
+}
+GameState copy= root.copy();
+PlayerState enemy= copy.enemy();
+int count= Math.min(enemy.hiddenHand,enemyHand.size());
+for (int i= 0;i < count;i++){
+enemy.hand.add(new CardInstance(-100 - i,enemyHand.get(i)));
+}
+enemy.hiddenHand -=count;
+return copy;
+}
+public List<CardDefinition> drawsForNext(GameState current){
+boolean ally= current.active()==1;
+List<CardDefinition> cards= ally ? allyDeck : enemyDeck;
+int from= (ally ? initialAllyDeck : initialEnemyDeck) - current.defender().deck;
+return from >=cards.size() ? List.of() : cards.subList(from,cards.size());
+}
 }
 
-final class OpponentModel {
- public HiddenScenario visible(GameState root) {
-  return new HiddenScenario("visible", List.of(), List.of(), List.of(), root.ally().deck, root.enemy().deck);
- }
-
- public HiddenScenario sampled(GameState root, DraftState draft) {
-  Random random = new Random(20261128L + root.ply());
-  List<CardDefinition> allyDeck = draft.remainingDeck();
-  List<CardDefinition> enemyCards = remainingEnemyCards(draft);
-  Collections.shuffle(allyDeck, random);
-  Collections.shuffle(enemyCards, random);
-
-  int totalAvailable = Math.min(enemyCards.size(), root.enemy().hiddenHand + root.enemy().deck);
-  int guessedHand = Math.min(totalAvailable, root.enemy().hiddenHand);
-  return new HiddenScenario("deck miroir corrigé", List.copyOf(enemyCards.subList(0, guessedHand)),
-    List.copyOf(allyDeck), List.copyOf(enemyCards.subList(guessedHand, totalAvailable)),
-    root.ally().deck, root.enemy().deck);
- }
-
- private List<CardDefinition> remainingEnemyCards(DraftState draft) {
-  List<CardDefinition> picks = draft.chosenCards();
-  List<List<CardDefinition>> offers = draft.offers();
-  int[] playedByOffer = new int[picks.size()];
-  Arrays.fill(playedByOffer, -1);
-  int unknown = 0;
-  for (var entry : draft.enemyRevealed().entrySet()) {
-   for (int copy = 0; copy < entry.getValue(); copy++) {
-    if (!assign(entry.getKey(), offers, picks, playedByOffer, new boolean[picks.size()])) {
-     unknown++;
-    }
-   }
-  }
-
-  List<CardDefinition> remaining = new ArrayList<>();
-  for (int index = 0; index < picks.size(); index++) {
-   if (playedByOffer[index] == -1) {
-    remaining.add(picks.get(index));
-   }
-  }
-  while (unknown-- > 0 && !remaining.isEmpty()) {
-   remaining.remove(remaining.size() - 1);
-  }
-  return remaining;
- }
-
- private boolean assign(int number, List<List<CardDefinition>> offers, List<CardDefinition> picks,
-         int[] playedByOffer, boolean[] visited) {
-  for (int index = 0; index < picks.size(); index++) {
-   if (!visited[index] && picks.get(index).number() == number && playedByOffer[index] == -1) {
-    playedByOffer[index] = number;
-    return true;
-   }
-  }
-  for (int index = 0; index < picks.size(); index++) {
-   if (visited[index] || offers.get(index).stream().noneMatch(card -> card.number() == number)) {
-    continue;
-   }
-   visited[index] = true;
-   int previous = playedByOffer[index];
-   if (previous == -1 || assign(previous, offers, picks, playedByOffer, visited)) {
-    playedByOffer[index] = number;
-    return true;
-   }
-  }
-  return false;
- }
+final class OpponentModel{
+public HiddenScenario visible(GameState root){
+return new HiddenScenario("visible",List.of(),List.of(),List.of(),root.ally().deck,root.enemy().deck);
+}
+public HiddenScenario sampled(GameState root,DraftState draft){
+Random random= new Random(20261128L + root.ply());
+List<CardDefinition> allyDeck= draft.remainingDeck();
+List<CardDefinition> enemyCards= remainingEnemyCards(draft);
+Collections.shuffle(allyDeck,random);
+Collections.shuffle(enemyCards,random);
+int totalAvailable= Math.min(enemyCards.size(),root.enemy().hiddenHand + root.enemy().deck);
+int guessedHand= Math.min(totalAvailable,root.enemy().hiddenHand);
+return new HiddenScenario("deck miroir corrigé",List.copyOf(enemyCards.subList(0,guessedHand)),
+List.copyOf(allyDeck),List.copyOf(enemyCards.subList(guessedHand,totalAvailable)),
+root.ally().deck,root.enemy().deck);
+}
+private List<CardDefinition> remainingEnemyCards(DraftState draft){
+List<CardDefinition> picks= draft.chosenCards();
+List<List<CardDefinition>> offers= draft.offers();
+int[] playedByOffer= new int[picks.size()];
+Arrays.fill(playedByOffer,-1);
+int unknown= 0;
+for (var entry : draft.enemyRevealed().entrySet()){
+for (int copy= 0;copy < entry.getValue();copy++){
+if (!assign(entry.getKey(),offers,picks,playedByOffer,new boolean[picks.size()])){
+unknown++;
+}
+}
+}
+List<CardDefinition> remaining= new ArrayList<>();
+for (int index= 0;index < picks.size();index++){
+if (playedByOffer[index]==-1){
+remaining.add(picks.get(index));
+}
+}
+while (unknown-- > 0 && !remaining.isEmpty()){
+remaining.remove(remaining.size() - 1);
+}
+return remaining;
+}
+private boolean assign(int number,List<List<CardDefinition>> offers,List<CardDefinition> picks,
+int[] playedByOffer,boolean[] visited){
+for (int index= 0;index < picks.size();index++){
+if (!visited[index] && picks.get(index).number()==number && playedByOffer[index]==-1){
+playedByOffer[index]= number;
+return true;
+}
+}
+for (int index= 0;index < picks.size();index++){
+if (visited[index] || offers.get(index).stream().noneMatch(card -> card.number()==number)){
+continue;
+}
+visited[index]= true;
+int previous= playedByOffer[index];
+if (previous==-1 || assign(previous,offers,picks,playedByOffer,visited)){
+playedByOffer[index]= number;
+return true;
+}
+}
+return false;
+}
 }
 
-record PlanAssessment(TurnPlan plan, CombatScore score, List<ScenarioResult> scenarios,
-        boolean firstReplyLethal, boolean lethalInconclusive, boolean earlyDecimate,
-        CombatScore visibleReply, int depth) {
+record PlanAssessment(TurnPlan plan,CombatScore score,List<ScenarioResult> scenarios,
+boolean firstReplyLethal,boolean lethalInconclusive,boolean earlyDecimate,
+CombatScore visibleReply,int depth,
+int visibleBoard,int boardPenalty,int faceHealth){
 }
 
-enum PlanFamily {
- GENERAL, LETHAL, REMOVAL, PROTECTION, DEVELOPMENT, PRESSURE, ITEMS, CONSERVATION
+enum PlanFamily{
+GENERAL,LETHAL,REMOVAL,PROTECTION,DEVELOPMENT,PRESSURE,ITEMS,CONSERVATION
 }
 
-record PlayerSnapshot(int health, int mana, int deck, int rune, int nextDraw, int runeDraw, int hiddenHand,
-       List<CardInstance> hand, List<CreatureState> board) {
- static PlayerSnapshot of(PlayerState player) {
-  return new PlayerSnapshot(player.health, player.mana, player.deck, player.rune,
-    player.nextDraw, player.runeDraw, player.hiddenHand, player.hand, player.board);
- }
+record PlayerSnapshot(int health,int mana,int deck,int rune,int nextDraw,int runeDraw,int hiddenHand,
+List<CardInstance> hand,List<CreatureState> board){
+static PlayerSnapshot of(PlayerState player){
+return new PlayerSnapshot(player.health,player.mana,player.deck,player.rune,
+player.nextDraw,player.runeDraw,player.hiddenHand,player.hand,player.board);
+}
 }
 
-record PositionKey(PlayerSnapshot ally, PlayerSnapshot enemy) {
- static PositionKey of(GameState state) {
-  return new PositionKey(PlayerSnapshot.of(state.ally()), PlayerSnapshot.of(state.enemy()));
- }
+record PositionKey(PlayerSnapshot ally,PlayerSnapshot enemy){
+static PositionKey of(GameState state){
+return new PositionKey(PlayerSnapshot.of(state.ally()),PlayerSnapshot.of(state.enemy()));
+}
 }
 
-record ScenarioResult(HiddenScenario scenario, SearchLine line) {
+record ScenarioResult(HiddenScenario scenario,SearchLine line){
 }
 
-final class SearchBudget {
- private final long start;
- private final long deadline;
- private long phaseDeadline = Long.MAX_VALUE;
- private int nodes;
- private int truncatedTurns;
- private String cutoff;
-
- public SearchBudget(long start, int milliseconds) {
-  this.start = start;
-  deadline = start + milliseconds * 1_000_000L;
- }
-
- public boolean expired() {
-  long now = System.nanoTime();
-  if (cutoff == null) {
-   if (nodes >= 9_000) {
-    cutoff = "plafond d'états";
-   } else if (now >= deadline) {
-    cutoff = "chrono";
-   }
-  }
-  return cutoff != null || now >= phaseDeadline;
- }
-
- long splitPhase(int remainingShares) {
-  long previous = phaseDeadline;
-  long now = System.nanoTime();
-  phaseDeadline = now + Math.max(0, Math.min(deadline, previous) - now) / remainingShares;
-  return previous;
- }
-
- void restorePhase(long previous) {
-  phaseDeadline = previous;
- }
-
- public String cutoff() {
-  return expired() ? cutoff : "";
- }
-
- public void visit() {
-  nodes++;
- }
-
- public int nodes() {
-  return nodes;
- }
-
- public void recordTruncatedTurn() {
-  truncatedTurns++;
- }
-
- public int truncatedTurns() {
-  return truncatedTurns;
- }
-
- public long elapsedMillis() {
-  return (System.nanoTime() - start) / 1_000_000L;
- }
+final class SearchBudget{
+private final long start;
+private final long deadline;
+private long phaseDeadline= Long.MAX_VALUE;
+private int nodes;
+record Truncations(int localQuota,int phaseDeadline,int globalTime,int globalQuota){
+public int total(){
+return localQuota + phaseDeadline + globalTime + globalQuota;
+}
+}
+private int localTruncations;
+private int phaseTruncations;
+private int timeTruncations;
+private int globalQuotaTruncations;
+private String cutoff;
+public SearchBudget(long start,int milliseconds){
+this.start= start;
+deadline= start + milliseconds * 1_000_000L;
+}
+public boolean expired(){
+long now= System.nanoTime();
+if (cutoff==null){
+if (nodes >=9_000){
+cutoff= "plafond d'états";
+} else if (now >=deadline){
+cutoff= "chrono";
+}
+}
+return cutoff !=null || now >=phaseDeadline;
+}
+long splitPhase(int remainingShares){
+long previous= phaseDeadline;
+long now= System.nanoTime();
+phaseDeadline= now + Math.max(0,Math.min(deadline,previous) - now) / remainingShares;
+return previous;
+}
+void restorePhase(long previous){
+phaseDeadline= previous;
+}
+public String cutoff(){
+expired();
+return cutoff==null ? "" : cutoff;
+}
+public void visit(){
+nodes++;
+}
+public int nodes(){
+return nodes;
+}
+void recordTruncatedTurn(int localLimit){
+long now= System.nanoTime();
+if (now >=deadline){
+timeTruncations++;
+} else if (nodes >=9_000){
+globalQuotaTruncations++;
+} else if (now >=phaseDeadline){
+phaseTruncations++;
+} else if (nodes >=localLimit){
+localTruncations++;
+}
+}
+public Truncations truncations(){
+return new Truncations(localTruncations,phaseTruncations,timeTruncations,globalQuotaTruncations);
+}
+public int truncatedTurns(){
+return truncations().total();
+}
+public long elapsedMillis(){
+return (System.nanoTime() - start) / 1_000_000L;
+}
 }
 
-record SearchLine(CombatScore score, TurnPlan turn, SearchLine continuation) {
+record SearchLine(CombatScore score,TurnPlan turn,SearchLine continuation){
 }
 
-final class TacticalLethal {
- enum Status { FOUND, IMPOSSIBLE, INCONCLUSIVE }
-
- record Result(Status status, TurnPlan plan) {}
- private final LegalActionGenerator legal = new LegalActionGenerator();
- private final ActionSimulator simulator = new ActionSimulator();
- private final PositionEvaluator evaluator = new PositionEvaluator();
-
- Result find(GameState start, SearchBudget budget, int allowance) {
-  if (start.winner() >= 0 || upperDamage(start) < start.defender().health) {
-   return new Result(Status.IMPOSSIBLE, null);
-  }
-  int limit = budget.nodes() + allowance;
-  TurnPlan plan = explore(start, new ArrayList<>(), new HashSet<>(), budget, limit);
-  if (plan != null) {
-   return new Result(Status.FOUND, plan);
-  }
-  Status status = budget.expired() || budget.nodes() >= limit ? Status.INCONCLUSIVE : Status.IMPOSSIBLE;
-  return new Result(status, null);
- }
-
- private TurnPlan explore(GameState state, List<Action> path, Set<PositionKey> seen,
-        SearchBudget budget, int limit) {
-  if (state.winner() == state.active()) {
-   return new TurnPlan(state, List.copyOf(path), evaluator.evaluate(state), PlanFamily.LETHAL);
-  }
-  if (budget.expired() || budget.nodes() >= limit || state.winner() >= 0
-    || upperDamage(state) < state.defender().health || !seen.add(PositionKey.of(state))) {
-   return null;
-  }
-
-  List<Action> actions = legal.generate(state);
-  actions.sort(Comparator.comparingInt((Action action) -> priority(state, action)).reversed());
-  for (Action action : actions) {
-   if (budget.expired() || budget.nodes() >= limit) {
-    break;
-   }
-   budget.visit();
-   path.add(action);
-   TurnPlan win = explore(simulator.apply(state, action), path, seen, budget, limit);
-   path.remove(path.size() - 1);
-   if (win != null) {
-    return win;
-   }
-  }
-  return null;
- }
-
- private int upperDamage(GameState state) {
-  int damage = 0;
-  boolean grantCharge = false;
-  for (var instance : state.actor().hand) {
-   var card = instance.definition();
-   if (card.cost() <= state.actor().mana && card.type() == CardType.GREEN && card.has(Ability.CHARGE)) {
-    grantCharge = true;
-   }
-  }
-  for (CreatureState creature : state.actor().board) {
-   if (creature.ready() || (grantCharge && !creature.attacked())) {
-    damage += creature.attack();
-   }
-  }
-  for (var instance : state.actor().hand) {
-   var card = instance.definition();
-   if (card.cost() > state.actor().mana) {
-    continue;
-   }
-   damage += Math.max(0, -card.enemyHealth());
-   if (card.type() == CardType.BLUE) {
-    damage += Math.max(0, -card.defense());
-   } else if (card.type() == CardType.GREEN
-     || (card.type() == CardType.CREATURE && (card.has(Ability.CHARGE) || grantCharge))) {
-    damage += Math.max(0, card.attack());
-   }
-  }
-  return damage;
- }
-
- private int priority(GameState state, Action action) {
-  if (action.type() == ActionType.ATTACK) {
-   CreatureState attacker = state.actor().creature(action.source());
-   if (action.target() == Action.HERO) {
-    return 30 + attacker.attack();
-   }
-   CreatureState target = state.defender().creature(action.target());
-   if (target.has(Ability.GUARD) && target.has(Ability.WARD) && attacker.attack() > 0) {
-    return 48 - Math.min(16, attacker.attack()) - (attacker.has(Ability.LETHAL) ? 8 : 0);
-   }
-   if (target.has(Ability.GUARD) && attacker.has(Ability.LETHAL) && attacker.attack() > 0) {
-    return 48 + (attacker.has(Ability.BREAKTHROUGH) ? attacker.attack() : -Math.min(4, attacker.attack() - 1));
-   }
-   return (target.has(Ability.GUARD) ? 25 : 0)
-     + (attacker.has(Ability.LETHAL) ? 4 : 0) + attacker.attack();
-  }
-  var card = state.actor().card(action.source()).definition();
-  return switch (card.type()) {
-   case GREEN -> buffPriority(state.actor().creature(action.target()), card.attack(),
-     card.has(Ability.CHARGE));
-   case BLUE, RED -> (action.target() == Action.HERO ? 44
-     : state.defender().creature(action.target()).has(Ability.GUARD) ? 42 : 12) - card.defense();
-   case CREATURE -> card.has(Ability.CHARGE) ? 28 + card.attack() : 5 - card.enemyHealth();
-  };
- }
-
- private int buffPriority(CreatureState target, int attackBonus, boolean charge) {
-  return (target.ready() ? 38 : 15) + attackBonus + (charge ? 12 : 0)
-    + (attackBonus > 0 && target.has(Ability.BREAKTHROUGH) ? 8 : 0);
- }
+final class TacticalLethal{
+enum Status{ FOUND,IMPOSSIBLE,INCONCLUSIVE }
+record Result(Status status,TurnPlan plan){}
+private final LegalActionGenerator legal= new LegalActionGenerator();
+private final ActionSimulator simulator= new ActionSimulator();
+private final PositionEvaluator evaluator= new PositionEvaluator();
+Result find(GameState start,SearchBudget budget,int allowance){
+if (start.winner() >=0 || upperDamage(start) < start.defender().health){
+return new Result(Status.IMPOSSIBLE,null);
+}
+int limit= budget.nodes() + allowance;
+TurnPlan plan= explore(start,new ArrayList<>(),new HashSet<>(),budget,limit);
+if (plan !=null){
+return new Result(Status.FOUND,plan);
+}
+Status status= budget.expired() || budget.nodes() >=limit ? Status.INCONCLUSIVE : Status.IMPOSSIBLE;
+return new Result(status,null);
+}
+private TurnPlan explore(GameState state,List<Action> path,Set<PositionKey> seen,
+SearchBudget budget,int limit){
+if (state.winner()==state.active()){
+return new TurnPlan(state,List.copyOf(path),evaluator.evaluate(state),PlanFamily.LETHAL);
+}
+if (budget.expired() || budget.nodes() >=limit || state.winner() >=0
+|| upperDamage(state) < state.defender().health || !seen.add(PositionKey.of(state))){
+return null;
+}
+List<Action> actions= legal.generate(state);
+actions.sort(Comparator.comparingInt((Action action) -> priority(state,action)).reversed());
+for (Action action : actions){
+if (budget.expired() || budget.nodes() >=limit){
+break;
+}
+budget.visit();
+path.add(action);
+TurnPlan win= explore(simulator.apply(state,action),path,seen,budget,limit);
+path.remove(path.size() - 1);
+if (win !=null){
+return win;
+}
+}
+return null;
+}
+private int upperDamage(GameState state){
+int damage= 0;
+boolean grantCharge= false;
+for (var instance : state.actor().hand){
+var card= instance.definition();
+if (card.cost() <=state.actor().mana && card.type()==CardType.GREEN && card.has(Ability.CHARGE)){
+grantCharge= true;
+}
+}
+for (CreatureState creature : state.actor().board){
+if (creature.ready() || (grantCharge && !creature.attacked())){
+damage +=creature.attack();
+}
+}
+for (var instance : state.actor().hand){
+var card= instance.definition();
+if (card.cost() > state.actor().mana){
+continue;
+}
+damage +=Math.max(0,-card.enemyHealth());
+if (card.type()==CardType.BLUE){
+damage +=Math.max(0,-card.defense());
+} else if (card.type()==CardType.GREEN
+|| (card.type()==CardType.CREATURE && (card.has(Ability.CHARGE) || grantCharge))){
+damage +=Math.max(0,card.attack());
+}
+}
+return damage;
+}
+private int priority(GameState state,Action action){
+if (action.type()==ActionType.ATTACK){
+CreatureState attacker= state.actor().creature(action.source());
+if (action.target()==Action.HERO){
+return 30 + attacker.attack();
+}
+CreatureState target= state.defender().creature(action.target());
+if (target.has(Ability.GUARD) && target.has(Ability.WARD) && attacker.attack() > 0){
+return 48 - Math.min(16,attacker.attack()) - (attacker.has(Ability.LETHAL) ? 8 : 0);
+}
+if (target.has(Ability.GUARD) && attacker.has(Ability.LETHAL) && attacker.attack() > 0){
+return 48 + (attacker.has(Ability.BREAKTHROUGH) ? attacker.attack() : -Math.min(4,attacker.attack() - 1));
+}
+return (target.has(Ability.GUARD) ? 25 : 0)
++ (attacker.has(Ability.LETHAL) ? 4 : 0) + attacker.attack();
+}
+var card= state.actor().card(action.source()).definition();
+return switch (card.type()){
+case GREEN -> buffPriority(state.actor().creature(action.target()),card.attack(),
+card.has(Ability.CHARGE));
+case BLUE,RED -> (action.target()==Action.HERO ? 44
+: state.defender().creature(action.target()).has(Ability.GUARD) ? 42 : 12) - card.defense();
+case CREATURE -> card.has(Ability.CHARGE) ? 28 + card.attack() : 5 - card.enemyHealth();
+};
+}
+private int buffPriority(CreatureState target,int attackBonus,boolean charge){
+return (target.ready() ? 38 : 15) + attackBonus + (charge ? 12 : 0)
++ (attackBonus > 0 && target.has(Ability.BREAKTHROUGH) ? 8 : 0);
+}
 }
 
-record TacticalPosition(TacticalPosition.Side ally, TacticalPosition.Side enemy) {
- static TacticalPosition of(GameState state) {
-  return new TacticalPosition(side(state.ally()), side(state.enemy()));
- }
-
- private static Side side(PlayerState side) {
-  CreatureKey[] creatures = new CreatureKey[side.board.size()];
-  for (int i = 0; i < creatures.length; i++) {
-   var creature = side.board.get(i);
-   creatures[i] = new CreatureKey(creature.attack(), creature.defense(), creature.abilities(),
-     creature.cost());
-  }
-  int[] cards = new int[side.hand.size()];
-  for (int i = 0; i < cards.length; i++) {
-   cards[i] = side.hand.get(i).definition().number();
-  }
-  Arrays.sort(creatures);
-  Arrays.sort(cards);
-  return new Side(side.health, side.mana, side.rune, side.nextDraw, side.runeDraw,
-    Arrays.asList(creatures), new Cards(cards));
- }
-
- record Side(int health, int mana, int rune, int nextDraw, int runeDraw,
-    java.util.List<CreatureKey> creatures, Cards cards) {}
-
- record CreatureKey(int attack, int defense, int abilities, int cost) implements Comparable<CreatureKey> {
-  @Override
-  public int compareTo(CreatureKey other) {
-   int order = Integer.compare(attack, other.attack);
-   if (order == 0) order = Integer.compare(defense, other.defense);
-   if (order == 0) order = Integer.compare(abilities, other.abilities);
-   return order != 0 ? order : Integer.compare(cost, other.cost);
-  }
- }
-
- record Cards(int[] numbers) {
-  @Override
-  public boolean equals(Object other) {
-   return other instanceof Cards cards && Arrays.equals(numbers, cards.numbers);
-  }
-
-  @Override
-  public int hashCode() {
-   return Arrays.hashCode(numbers);
-  }
- }
+record TacticalPosition(TacticalPosition.Side ally,TacticalPosition.Side enemy){
+static TacticalPosition of(GameState state){
+return new TacticalPosition(side(state.ally()),side(state.enemy()));
+}
+private static Side side(PlayerState side){
+CreatureKey[] creatures= new CreatureKey[side.board.size()];
+for (int i= 0;i < creatures.length;i++){
+var creature= side.board.get(i);
+creatures[i]= new CreatureKey(creature.attack(),creature.defense(),creature.abilities(),
+creature.cost());
+}
+int[] cards= new int[side.hand.size()];
+for (int i= 0;i < cards.length;i++){
+cards[i]= side.hand.get(i).definition().number();
+}
+Arrays.sort(creatures);
+Arrays.sort(cards);
+return new Side(side.health,side.mana,side.rune,side.nextDraw,side.runeDraw,
+Arrays.asList(creatures),new Cards(cards));
+}
+record Side(int health,int mana,int rune,int nextDraw,int runeDraw,
+java.util.List<CreatureKey> creatures,Cards cards){}
+record CreatureKey(int attack,int defense,int abilities,int cost) implements Comparable<CreatureKey>{
+@Override
+public int compareTo(CreatureKey other){
+int order= Integer.compare(attack,other.attack);
+if (order==0) order= Integer.compare(defense,other.defense);
+if (order==0) order= Integer.compare(abilities,other.abilities);
+return order !=0 ? order : Integer.compare(cost,other.cost);
+}
+}
+record Cards(int[] numbers){
+@Override
+public boolean equals(Object other){
+return other instanceof Cards cards && Arrays.equals(numbers,cards.numbers);
+}
+@Override
+public int hashCode(){
+return Arrays.hashCode(numbers);
+}
+}
 }
 
-record TurnPlan(GameState end, List<Action> actions, CombatScore score, PlanFamily family) {
- public TurnPlan(GameState end, List<Action> actions, CombatScore score) {
-  this(end, actions, score, PlanFamily.GENERAL);
- }
+record TurnPlan(GameState end,List<Action> actions,CombatScore score,PlanFamily family){
+public TurnPlan(GameState end,List<Action> actions,CombatScore score){
+this(end,actions,score,PlanFamily.GENERAL);
+}
 }
 
-final class TurnSearch {
- record Result(List<TurnPlan> plans, TacticalLethal.Status lethal) {}
- private final LegalActionGenerator legal = new LegalActionGenerator();
- private final ActionSimulator simulator = new ActionSimulator();
- private final PositionEvaluator evaluator = new PositionEvaluator();
- private final TacticalLethal tactical = new TacticalLethal();
-
- private TurnPlan pass(GameState state) {
-  return new TurnPlan(state, List.of(), evaluator.evaluate(state));
- }
-
- TurnPlan summonFallback(TurnPlan pass) {
-  GameState start = pass.end();
-  TurnPlan best = null;
-  for (Action summon : legal.generate(start)) {
-   if (summon.type() != ActionType.SUMMON) {
-    continue;
-   }
-   GameState after = simulator.apply(start, summon);
-   var score = evaluator.evaluate(after);
-   if (score.outcome() >= 0 && (best == null || score.compareTo(best.score()) > 0)) {
-    best = new TurnPlan(after, List.of(summon), score, PlanFamily.DEVELOPMENT);
-   }
-  }
-  return best == null ? pass : best;
- }
-
- TurnPlan finishFreeAttacks(TurnPlan plan) {
-  GameState end = plan.end();
-  if (end.winner() >= 0 || end.defender().hasGuard()) {
-   return plan;
-  }
-  List<Action> actions = null;
-  for (CreatureState creature : plan.end().actor().board) {
-   if (!creature.ready() || creature.attack() == 0) {
-    continue;
-   }
-   if (actions == null) {
-    actions = new ArrayList<>(plan.actions());
-   }
-   Action attack = Action.attack(creature.id(), Action.HERO);
-   actions.add(attack);
-   end = simulator.apply(end, attack);
-   if (end.winner() >= 0) {
-    break;
-   }
-  }
-  return actions == null ? plan : new TurnPlan(end, List.copyOf(actions), evaluator.evaluate(end), plan.family());
- }
-
- TurnPlan splitDevelopment(GameState start, List<TurnPlan> finalists, SearchBudget budget) {
-  Set<PositionKey> seen = new HashSet<>();
-  Set<PositionKey> attackPositions = new HashSet<>();
-  for (TurnPlan plan : finalists) {
-   seen.add(PositionKey.of(plan.end()));
-  }
-  TurnPlan best = null;
-  int bestBoard = Integer.MIN_VALUE;
-  int bestRemovedAttack = -1;
-  int limit = budget.nodes() + 64;
-  for (TurnPlan plan : finalists) {
-   if (budget.expired() || budget.nodes() >= limit) {
-    break;
-   }
-   if (plan.end().enemy().board.size() >= start.enemy().board.size()) {
-    continue;
-   }
-   GameState after = start;
-   List<Action> attacks = new ArrayList<>();
-   for (Action action : plan.actions()) {
-    if (budget.expired() || budget.nodes() >= limit) {
-     return best;
-    }
-    if (action.type() == ActionType.ATTACK && legal.generate(after).contains(action)) {
-     after = simulator.apply(after, action);
-     attacks.add(action);
-     budget.visit();
-    }
-   }
-   if (after.enemy().board.size() >= start.enemy().board.size()
-     || !attackPositions.add(PositionKey.of(after))) {
-    continue;
-   }
-   GameState attacked = after;
-   int removedAttack = start.enemy().board.stream()
-     .filter(c -> attacked.enemy().board.stream().noneMatch(left -> left.id() == c.id()))
-     .mapToInt(CreatureState::attack).max().orElse(0);
-   var summons = legal.generate(after).stream().filter(action -> action.type() == ActionType.SUMMON
-     && !start.ally().card(action.source()).definition().has(Ability.LETHAL)).toList();
-   for (int first = 0; first < summons.size(); first++) {
-    Action summon = summons.get(first);
-    GameState one = simulator.apply(after, summon);
-    for (Action other : summons.subList(first + 1, summons.size())) {
-     if (budget.expired() || budget.nodes() >= limit) {
-      return best;
-     }
-     if (!legal.generate(one).contains(other)) {
-      continue;
-     }
-     budget.visit();
-     GameState end = simulator.apply(one, other);
-     if (!seen.add(PositionKey.of(end)) || end.winner() >= 0) {
-      continue;
-     }
-     var score = evaluator.evaluate(end);
-     int board = score.board();
-     if (end.enemy().board.stream().anyMatch(c -> c.attack() > 0 && c.has(Ability.LETHAL))) {
-      board -= 4 * end.ally().board.stream().filter(c ->
-        c.summoned() && c.has(Ability.GUARD) && !c.has(Ability.WARD))
-        .mapToInt(CreatureState::defense).max().orElse(0);
-     }
-     if (best == null || score.safety() > best.score().safety()
-       || (score.safety() == best.score().safety() && (removedAttack > bestRemovedAttack
-        || (removedAttack == bestRemovedAttack && board > bestBoard)))) {
-      List<Action> actions = new ArrayList<>(attacks);
-      actions.add(summon);
-      actions.add(other);
-      best = new TurnPlan(end, List.copyOf(actions), score, PlanFamily.DEVELOPMENT);
-      bestBoard = board;
-      bestRemovedAttack = removedAttack;
-     }
-    }
-   }
-  }
-  return best;
- }
-
- TurnPlan preserveDrain(GameState start, TurnPlan plan, SearchBudget budget) {
-  List<Action> actions = plan.actions();
-  for (int tradeIndex = 0; tradeIndex < actions.size() && !budget.expired(); tradeIndex++) {
-   Action trade = actions.get(tradeIndex);
-   CreatureState drain = findCreature(start, trade.source());
-   if (trade.type() != ActionType.ATTACK || trade.target() == Action.HERO
-     || drain == null || drain.attack() < 2 || !drain.has(Ability.DRAIN)
-     || findCreature(plan.end(), drain.id()) != null) {
-    continue;
-   }
-   for (int faceIndex = 0; faceIndex < actions.size() && !budget.expired(); faceIndex++) {
-    Action face = actions.get(faceIndex);
-    CreatureState survivor = findCreature(plan.end(), face.source());
-    if (face.type() != ActionType.ATTACK || face.target() != Action.HERO || survivor == null
-      || survivor.attack() != drain.attack() || survivor.has(Ability.DRAIN)) {
-     continue;
-    }
-    List<Action> swapped = new ArrayList<>(actions);
-    swapped.set(tradeIndex, Action.attack(face.source(), trade.target()));
-    swapped.set(faceIndex, Action.attack(trade.source(), Action.HERO));
-    GameState end = start;
-    for (Action action : swapped) {
-     if (budget.expired() || !legal.generate(end).contains(action)) {
-      end = null;
-      break;
-     }
-     budget.visit();
-     end = simulator.apply(end, action);
-    }
-    if (end != null && end.actor().health >= plan.end().actor().health
-      && findCreature(end, drain.id()) != null
-      && findCreature(end, survivor.id()) == null
-      && end.defender().health == plan.end().defender().health
-      && end.defender().board.equals(plan.end().defender().board)) {
-     return new TurnPlan(end, List.copyOf(swapped), evaluator.evaluate(end), plan.family());
-    }
-   }
-  }
-  return null;
- }
-
- private CreatureState findCreature(GameState state, int id) {
-  return state.actor().board.stream().filter(creature -> creature.id() == id).findFirst().orElse(null);
- }
-
- private TurnPlan directWin(GameState state) {
-  if (state.winner() >= 0 || state.defender().hasGuard()) {
-   return null;
-  }
-  int damage = 0;
-  for (var creature : state.actor().board) {
-   if (creature.ready()) {
-    damage += creature.attack();
-   }
-  }
-  if (damage < state.defender().health) {
-   return null;
-  }
-  List<Action> actions = new ArrayList<>();
-  GameState result = state;
-  for (var creature : state.actor().board) {
-   if (creature.ready() && creature.attack() > 0) {
-    Action action = Action.attack(creature.id(), Action.HERO);
-    actions.add(action);
-    result = simulator.apply(result, action);
-    if (result.winner() == state.active()) {
-     return new TurnPlan(result, List.copyOf(actions), evaluator.evaluate(result), PlanFamily.LETHAL);
-    }
-   }
-  }
-  return null;
- }
-
- public List<TurnPlan> find(GameState start, int width, int maxPlans, SearchBudget budget, int allowance) {
-  return find(start, width, maxPlans, budget, allowance, false);
- }
-
- public List<TurnPlan> find(GameState start, int width, int maxPlans, SearchBudget budget, int allowance,
-          boolean diversify) {
-  return search(start, width, maxPlans, budget, allowance, diversify).plans();
- }
-
- Result search(GameState start, int width, int maxPlans, SearchBudget budget, int allowance, boolean diversify) {
-  TurnPlan stop = pass(start);
-  List<TurnPlan> best = new ArrayList<>();
-  best.add(stop);
-  TurnPlan direct = directWin(start);
-  if (direct != null) {
-   return new Result(List.of(direct), TacticalLethal.Status.FOUND);
-  }
-  TacticalLethal.Result lethal = tactical.find(start, budget, diversify ? 160 : 64);
-  if (lethal.plan() != null) {
-   return new Result(List.of(lethal.plan()), lethal.status());
-  }
-  CandidatePool.Initial initial = diversify ? new CandidatePool.Initial(start, stop.score().safety()) : null;
-  CandidatePool pool = initial == null ? null : new CandidatePool(initial, 5);
-  if (pool != null) {
-   pool.offer(stop);
-  }
-  int rankedLimit = diversify ? maxPlans * 3 : maxPlans;
-  List<TurnPlan> frontier = List.of(stop);
-  Set<PositionKey> visited = new HashSet<>();
-  visited.add(PositionKey.of(start));
-  int endOfAllowance = budget.nodes() + allowance;
-
-  while (!frontier.isEmpty()) {
-   List<TurnPlan> next = new ArrayList<>();
-   CandidatePool prefixes = initial == null ? null : new CandidatePool(initial, 1);
-   TurnPlan tradePrefix = null;
-   for (TurnPlan candidate : frontier) {
-    for (Action action : legal.generate(candidate.end())) {
-     if (budget.expired() || budget.nodes() >= endOfAllowance) {
-      budget.recordTruncatedTurn();
-      return new Result(pool == null ? best : pool.select(best, maxPlans), lethal.status());
-     }
-     if (action.type() == ActionType.ATTACK
-       && candidate.end().actor().creature(action.source()).attack() == 0
-       && (action.target() == Action.HERO
-        || candidate.end().defender().creature(action.target()).attack() == 0)) {
-      continue;
-     }
-     budget.visit();
-     GameState after = simulator.apply(candidate.end(), action);
-     if (!visited.add(PositionKey.of(after))) {
-      continue;
-     }
-     var score = evaluator.evaluate(after);
-     if (pool == null && !fits(best, score, start.active(), rankedLimit)
-       && !fits(next, score, start.active(), width)) {
-      continue;
-     }
-     List<Action> path = new ArrayList<>(candidate.actions());
-     path.add(action);
-     TurnPlan plan = new TurnPlan(after, List.copyOf(path), score);
-     if (after.winner() == start.active()) {
-      return new Result(List.of(new TurnPlan(after, plan.actions(), score, PlanFamily.LETHAL)),
-        TacticalLethal.Status.FOUND);
-     }
-     if (pool != null) {
-      pool.offer(plan);
-     }
-     insert(best, plan, start.active(), rankedLimit);
-     if (after.winner() < 0) {
-      if (prefixes != null) {
-       prefixes.offer(plan);
-       if ((tradePrefix == null || score.compareTo(tradePrefix.score()) > 0)
-         && canFinishTrade(candidate.end(), plan.end(), action)) {
-        tradePrefix = plan;
-       }
-      }
-      insert(next, plan, start.active(), width);
-     }
-    }
-   }
-   frontier = prefixes == null ? next : prefixes.extend(next, width, tradePrefix);
-  }
-  return new Result(pool == null ? best : pool.select(best, maxPlans), lethal.status());
- }
-
- private boolean canFinishTrade(GameState before, GameState after, Action action) {
-  if (action.type() != ActionType.ATTACK || action.target() == Action.HERO) {
-   return false;
-  }
-  CreatureState target = before.defender().creature(action.target());
-  CreatureState first = before.actor().creature(action.source());
-  if (first.abilities() != 0 || first.attack() <= 0 || first.defense() > target.attack()
-    || first.attack() >= target.defense() || target.has(Ability.WARD)
-    || (after.defender().hasGuard() && !target.has(Ability.GUARD))) {
-   return false;
-  }
-  for (CreatureState second : after.actor().board) {
-   if (!second.ready() || second.abilities() != 0 || second.defense() > target.attack()
-     || second.attack() != target.defense() - first.attack()) {
-    continue;
-   }
-   for (CreatureState survivor : after.actor().board) {
-    if (survivor.abilities() == 0 && survivor.attack() == target.defense()
-      && survivor.defense() <= target.attack()
-      && survivor.defense() > first.defense() + second.defense()) {
-     return true;
-    }
-   }
-  }
-  return false;
- }
-
- private boolean fits(List<TurnPlan> plans, CombatScore score, int active, int limit) {
-  return plans.size() < limit || compare(score.compareTo(plans.get(plans.size() - 1).score()), active) > 0;
- }
-
- private void insert(List<TurnPlan> plans, TurnPlan candidate, int active, int limit) {
-  int position = 0;
-  while (position < plans.size()
-    && compare(candidate.score().compareTo(plans.get(position).score()), active) <= 0) {
-   position++;
-  }
-  if (position < limit) {
-   plans.add(position, candidate);
-   if (plans.size() > limit) {
-    plans.remove(limit);
-   }
-  }
- }
-
- private int compare(int order, int active) {
-  return active == 0 ? order : -order;
- }
+final class TurnSearch{
+record Result(List<TurnPlan> plans,TacticalLethal.Status lethal,boolean truncated){}
+private final LegalActionGenerator legal= new LegalActionGenerator();
+private final ActionSimulator simulator= new ActionSimulator();
+private final PositionEvaluator evaluator= new PositionEvaluator();
+private final TacticalLethal tactical= new TacticalLethal();
+private TurnPlan pass(GameState state){
+return new TurnPlan(state,List.of(),evaluator.evaluate(state));
+}
+TurnPlan summonFallback(TurnPlan pass){
+GameState start= pass.end();
+TurnPlan best= null;
+for (Action summon : legal.generate(start)){
+if (summon.type() !=ActionType.SUMMON){
+continue;
+}
+GameState after= simulator.apply(start,summon);
+var score= evaluator.evaluate(after);
+if (score.outcome() >=0 && (best==null || score.compareTo(best.score()) > 0)){
+best= new TurnPlan(after,List.of(summon),score,PlanFamily.DEVELOPMENT);
+}
+}
+return best==null ? pass : best;
+}
+TurnPlan keepIdleChargesInHand(GameState start,TurnPlan plan){
+int handSize= plan.end().ally().handSize();
+if (handSize >=5){
+return plan;
+}
+Set<Integer> kept= new HashSet<>();
+for (Action summon : plan.actions()){
+if (summon.type() !=ActionType.SUMMON){
+continue;
+}
+var card= start.ally().card(summon.source()).definition();
+if (!freeCharge(card)){
+continue;
+}
+int id= summon.source();
+if (plan.actions().stream().anyMatch(action -> action.type()==ActionType.ATTACK
+&& action.source()==id)){
+continue;
+}
+kept.add(id);
+handSize++;
+for (Action action : plan.actions()){
+if (action.type()==ActionType.USE && action.target()==id){
+handSize++;
+}
+}
+if (handSize >=5){
+break;
+}
+}
+if (kept.isEmpty()){
+return plan;
+}
+List<Action> actions= new ArrayList<>();
+GameState end= start;
+for (Action action : plan.actions()){
+if ((action.type()==ActionType.SUMMON && kept.contains(action.source()))
+|| (action.type()==ActionType.USE && kept.contains(action.target()))){
+continue;
+}
+actions.add(action);
+end= simulator.apply(end,action);
+if (end.winner() >=0){
+break;
+}
+}
+return new TurnPlan(end,List.copyOf(actions),evaluator.evaluate(end),plan.family());
+}
+private boolean freeCharge(CardDefinition card){
+return card.type()==CardType.CREATURE && card.cost()==0 && card.attack()==1 && card.defense()==1
+&& card.has(Ability.CHARGE) && card.selfHealth()==0 && card.enemyHealth()==0 && card.draw()==0;
+}
+TurnPlan stripLargeWard(GameState start,TurnPlan plan){
+GameState end= plan.end();
+if (end.winner() >=0 || end.defender().board.stream().noneMatch(target -> target.attack() >=5 && target.has(Ability.WARD))){
+return plan;
+}
+CreatureState target= null;
+boolean guarded= end.defender().hasGuard();
+for (CreatureState enemy : end.defender().board){
+if (enemy.attack() >=5 && enemy.has(Ability.WARD) && !enemy.has(Ability.DRAIN)
+&& (!guarded || enemy.has(Ability.GUARD))
+&& (target==null || enemy.attack() > target.attack())){
+target= enemy;
+}
+}
+if (target==null){
+return plan;
+}
+List<Action> actions= new ArrayList<>(plan.actions());
+var spare= end.actor().hand.stream().filter(card -> freeCharge(card.definition())).findFirst();
+if (spare.isPresent() && end.actor().board.size() < PlayerState.BOARD_LIMIT){
+int id= spare.get().id();
+Action summon= Action.summon(id);
+Action attack= Action.attack(id,target.id());
+actions.add(summon);
+actions.add(attack);
+end= simulator.apply(simulator.apply(end,summon),attack);
+} else{
+if (actions.isEmpty()){
+return plan;
+}
+int index= actions.size() - 1;
+Action last= actions.get(index);
+if (last.type() !=ActionType.ATTACK || last.target() !=Action.HERO
+|| start.actor().hand.stream().noneMatch(card -> card.id()==last.source()
+&& freeCharge(card.definition()))){
+return plan;
+}
+Action hit= Action.attack(last.source(),target.id());
+end= start;
+for (Action played : actions.subList(0,index)){
+end= simulator.apply(end,played);
+}
+if (!legal.generate(end).contains(hit)){
+return plan;
+}
+actions.set(index,hit);
+end= simulator.apply(end,hit);
+}
+return new TurnPlan(end,List.copyOf(actions),evaluator.evaluate(end),plan.family());
+}
+List<TurnPlan> freeChargeTrades(List<TurnPlan> plans,SearchBudget budget){
+TurnPlan ward= null;
+TurnPlan removal= null;
+for (TurnPlan plan : plans){
+GameState start= plan.end();
+if (start.winner() >=0 || start.actor().board.size() >=PlayerState.BOARD_LIMIT || budget.expired()){
+continue;
+}
+var charges= start.actor().hand.stream().filter(card -> freeCharge(card.definition())).limit(2).toList();
+if (charges.isEmpty()){
+continue;
+}
+boolean guarded= start.defender().hasGuard();
+for (CreatureState target : start.defender().board){
+boolean shielded= target.has(Ability.WARD);
+if ((guarded && !target.has(Ability.GUARD)) || (!shielded && target.defense() > charges.size())){
+continue;
+}
+GameState end= start;
+List<Action> actions= new ArrayList<>(plan.actions());
+for (var charge : charges){
+if (budget.expired() || end.actor().board.size() >=PlayerState.BOARD_LIMIT){
+break;
+}
+Action summon= Action.summon(charge.id());
+Action attack= Action.attack(charge.id(),target.id());
+actions.add(summon);
+actions.add(attack);
+end= simulator.apply(simulator.apply(end,summon),attack);
+budget.visit();
+budget.visit();
+boolean killed= end.defender().board.stream().noneMatch(creature -> creature.id()==target.id());
+if (killed || shielded){
+var score= evaluator.evaluate(end);
+TurnPlan candidate= new TurnPlan(end,List.copyOf(actions),score,PlanFamily.REMOVAL);
+if (killed && (removal==null || score.compareTo(removal.score()) > 0)){
+removal= candidate;
+} else if (shielded && (ward==null || score.compareTo(ward.score()) > 0)){
+ward= candidate;
+}
+break;
+}
+}
+}
+}
+List<TurnPlan> trades= new ArrayList<>(2);
+if (removal !=null){
+trades.add(removal);
+}
+if (ward !=null){
+trades.add(ward);
+}
+return trades;
+}
+public TurnPlan cheapKnockout(GameState start,SearchBudget budget){
+int limit= budget.nodes() + 40;
+TurnPlan best= null;
+for (CreatureState target : start.defender().board){
+if (target.has(Ability.WARD)){
+continue;
+}
+for (CreatureState attacker : start.actor().board){
+if (budget.expired() || budget.nodes() >=limit){
+return best;
+}
+if (!attacker.ready() || attacker.attack() <=0 || attacker.attack() >=target.attack()
+|| (attacker.attack() < target.defense() && !attacker.has(Ability.LETHAL))){
+continue;
+}
+Action hit= Action.attack(attacker.id(),target.id());
+TurnPlan candidate= openCheapHit(start,hit,target.has(Ability.GUARD),new ArrayList<>(),
+new HashSet<>(),budget,limit);
+if (candidate !=null && (best==null || candidate.score().compareTo(best.score()) < 0)){
+best= candidate;
+}
+}
+}
+return best;
+}
+private TurnPlan openCheapHit(GameState state,Action hit,boolean targetGuards,List<Action> path,
+Set<PositionKey> seen,SearchBudget budget,int limit){
+if (budget.expired() || budget.nodes() >=limit || state.winner() >=0
+|| !seen.add(PositionKey.of(state))){
+return null;
+}
+if (!state.defender().hasGuard() || targetGuards){
+budget.visit();
+List<Action> actions= new ArrayList<>(path);
+actions.add(hit);
+GameState end= simulator.apply(state,hit);
+return finishFreeAttacks(new TurnPlan(end,List.copyOf(actions),evaluator.evaluate(end),PlanFamily.REMOVAL));
+}
+TurnPlan best= null;
+for (Action attack : legal.generate(state)){
+if (budget.expired() || budget.nodes() >=limit){
+break;
+}
+if (attack.type() !=ActionType.ATTACK || attack.source()==hit.source()
+|| state.actor().creature(attack.source()).attack() <=0){
+continue;
+}
+budget.visit();
+path.add(attack);
+TurnPlan candidate= openCheapHit(simulator.apply(state,attack),hit,false,path,seen,budget,limit);
+path.remove(path.size() - 1);
+if (candidate !=null && (best==null || candidate.score().compareTo(best.score()) < 0)){
+best= candidate;
+}
+}
+return best;
+}
+TurnPlan finishFreeAttacks(TurnPlan plan){
+GameState end= plan.end();
+if (end.winner() >=0 || end.defender().hasGuard()){
+return plan;
+}
+List<Action> actions= null;
+for (CreatureState creature : plan.end().actor().board){
+if (!creature.ready() || creature.attack()==0){
+continue;
+}
+if (actions==null){
+actions= new ArrayList<>(plan.actions());
+}
+Action attack= Action.attack(creature.id(),Action.HERO);
+actions.add(attack);
+end= simulator.apply(end,attack);
+if (end.winner() >=0){
+break;
+}
+}
+return actions==null ? plan : new TurnPlan(end,List.copyOf(actions),evaluator.evaluate(end),plan.family());
+}
+TurnPlan splitDevelopment(GameState start,List<TurnPlan> finalists,SearchBudget budget){
+Set<PositionKey> seen= new HashSet<>();
+Set<PositionKey> attackPositions= new HashSet<>();
+for (TurnPlan plan : finalists){
+seen.add(PositionKey.of(plan.end()));
+}
+TurnPlan best= null;
+int bestBoard= Integer.MIN_VALUE;
+int bestRemovedAttack= -1;
+int limit= budget.nodes() + 64;
+for (TurnPlan plan : finalists){
+if (budget.expired() || budget.nodes() >=limit){
+break;
+}
+if (plan.end().enemy().board.size() >=start.enemy().board.size()){
+continue;
+}
+GameState after= start;
+List<Action> attacks= new ArrayList<>();
+for (Action action : plan.actions()){
+if (budget.expired() || budget.nodes() >=limit){
+return best;
+}
+if (action.type()==ActionType.ATTACK && legal.generate(after).contains(action)){
+after= simulator.apply(after,action);
+attacks.add(action);
+budget.visit();
+}
+}
+if (after.enemy().board.size() >=start.enemy().board.size()
+|| !attackPositions.add(PositionKey.of(after))){
+continue;
+}
+GameState attacked= after;
+int removedAttack= start.enemy().board.stream()
+.filter(c -> attacked.enemy().board.stream().noneMatch(left -> left.id()==c.id()))
+.mapToInt(CreatureState::attack).max().orElse(0);
+var summons= legal.generate(after).stream().filter(action -> action.type()==ActionType.SUMMON
+&& !start.ally().card(action.source()).definition().has(Ability.LETHAL)).toList();
+for (int first= 0;first < summons.size();first++){
+Action summon= summons.get(first);
+GameState one= simulator.apply(after,summon);
+for (Action other : summons.subList(first + 1,summons.size())){
+if (budget.expired() || budget.nodes() >=limit){
+return best;
+}
+if (!legal.generate(one).contains(other)){
+continue;
+}
+budget.visit();
+GameState end= simulator.apply(one,other);
+if (!seen.add(PositionKey.of(end)) || end.winner() >=0){
+continue;
+}
+var score= evaluator.evaluate(end);
+int board= score.board();
+if (end.enemy().board.stream().anyMatch(c -> c.attack() > 0 && c.has(Ability.LETHAL))){
+board -=4 * end.ally().board.stream().filter(c ->
+c.summoned() && c.has(Ability.GUARD) && !c.has(Ability.WARD))
+.mapToInt(CreatureState::defense).max().orElse(0);
+}
+if (best==null || score.safety() > best.score().safety()
+|| (score.safety()==best.score().safety() && (removedAttack > bestRemovedAttack
+|| (removedAttack==bestRemovedAttack && board > bestBoard)))){
+List<Action> actions= new ArrayList<>(attacks);
+actions.add(summon);
+actions.add(other);
+best= new TurnPlan(end,List.copyOf(actions),score,PlanFamily.DEVELOPMENT);
+bestBoard= board;
+bestRemovedAttack= removedAttack;
+}
+}
+}
+}
+return best;
+}
+TurnPlan preserveDrain(GameState start,TurnPlan plan,SearchBudget budget){
+List<Action> actions= plan.actions();
+for (int tradeIndex= 0;tradeIndex < actions.size() && !budget.expired();tradeIndex++){
+Action trade= actions.get(tradeIndex);
+CreatureState drain= findCreature(start,trade.source());
+if (trade.type() !=ActionType.ATTACK || trade.target()==Action.HERO
+|| drain==null || drain.attack() < 2 || !drain.has(Ability.DRAIN)
+|| findCreature(plan.end(),drain.id()) !=null){
+continue;
+}
+for (int faceIndex= 0;faceIndex < actions.size() && !budget.expired();faceIndex++){
+Action face= actions.get(faceIndex);
+CreatureState survivor= findCreature(plan.end(),face.source());
+if (face.type() !=ActionType.ATTACK || face.target() !=Action.HERO || survivor==null
+|| survivor.attack() !=drain.attack() || survivor.has(Ability.DRAIN)){
+continue;
+}
+List<Action> swapped= new ArrayList<>(actions);
+swapped.set(tradeIndex,Action.attack(face.source(),trade.target()));
+swapped.set(faceIndex,Action.attack(trade.source(),Action.HERO));
+GameState end= start;
+for (Action action : swapped){
+if (budget.expired() || !legal.generate(end).contains(action)){
+end= null;
+break;
+}
+budget.visit();
+end= simulator.apply(end,action);
+}
+if (end !=null && end.actor().health >=plan.end().actor().health
+&& findCreature(end,drain.id()) !=null
+&& findCreature(end,survivor.id())==null
+&& end.defender().health==plan.end().defender().health
+&& end.defender().board.equals(plan.end().defender().board)){
+return new TurnPlan(end,List.copyOf(swapped),evaluator.evaluate(end),plan.family());
+}
+}
+}
+return null;
+}
+private CreatureState findCreature(GameState state,int id){
+return state.actor().board.stream().filter(creature -> creature.id()==id).findFirst().orElse(null);
+}
+private TurnPlan directWin(GameState state){
+if (state.winner() >=0 || state.defender().hasGuard()){
+return null;
+}
+int damage= 0;
+for (var creature : state.actor().board){
+if (creature.ready()){
+damage +=creature.attack();
+}
+}
+if (damage < state.defender().health){
+return null;
+}
+List<Action> actions= new ArrayList<>();
+GameState result= state;
+for (var creature : state.actor().board){
+if (creature.ready() && creature.attack() > 0){
+Action action= Action.attack(creature.id(),Action.HERO);
+actions.add(action);
+result= simulator.apply(result,action);
+if (result.winner()==state.active()){
+return new TurnPlan(result,List.copyOf(actions),evaluator.evaluate(result),PlanFamily.LETHAL);
+}
+}
+}
+return null;
+}
+public List<TurnPlan> find(GameState start,int width,int maxPlans,SearchBudget budget,int allowance){
+return find(start,width,maxPlans,budget,allowance,false);
+}
+public List<TurnPlan> find(GameState start,int width,int maxPlans,SearchBudget budget,int allowance,
+boolean diversify){
+return search(start,width,maxPlans,budget,allowance,diversify).plans();
+}
+Result search(GameState start,int width,int maxPlans,SearchBudget budget,int allowance,boolean diversify){
+return search(start,width,maxPlans,budget,allowance,diversify,diversify ? 160 : 64);
+}
+Result search(GameState start,int width,int maxPlans,SearchBudget budget,int allowance,
+boolean diversify,int lethalAllowance){
+TurnPlan stop= pass(start);
+List<TurnPlan> best= new ArrayList<>();
+best.add(stop);
+TurnPlan direct= directWin(start);
+if (direct !=null){
+return new Result(List.of(direct),TacticalLethal.Status.FOUND,false);
+}
+TacticalLethal.Result lethal= tactical.find(start,budget,lethalAllowance);
+if (lethal.plan() !=null){
+return new Result(List.of(lethal.plan()),lethal.status(),false);
+}
+CandidatePool.Initial initial= diversify ? new CandidatePool.Initial(start,stop.score().safety()) : null;
+CandidatePool pool= initial==null ? null : new CandidatePool(initial,5);
+if (pool !=null){
+pool.offer(stop);
+}
+int rankedLimit= diversify ? maxPlans * 3 : maxPlans;
+List<TurnPlan> frontier= List.of(stop);
+Set<PositionKey> visited= new HashSet<>();
+visited.add(PositionKey.of(start));
+int endOfAllowance= budget.nodes() + allowance;
+while (!frontier.isEmpty()){
+List<TurnPlan> next= new ArrayList<>();
+CandidatePool prefixes= initial==null ? null : new CandidatePool(initial,1);
+TurnPlan tradePrefix= null;
+for (TurnPlan candidate : frontier){
+for (Action action : legal.generate(candidate.end())){
+if (budget.expired() || budget.nodes() >=endOfAllowance){
+budget.recordTruncatedTurn(endOfAllowance);
+return new Result(pool==null ? best : pool.select(best,maxPlans),lethal.status(),true);
+}
+if (action.type()==ActionType.ATTACK
+&& candidate.end().actor().creature(action.source()).attack()==0
+&& (action.target()==Action.HERO
+|| candidate.end().defender().creature(action.target()).attack()==0)){
+continue;
+}
+budget.visit();
+GameState after= simulator.apply(candidate.end(),action);
+if (!visited.add(PositionKey.of(after))){
+continue;
+}
+var score= evaluator.evaluate(after);
+if (pool==null && !fits(best,score,start.active(),rankedLimit)
+&& !fits(next,score,start.active(),width)){
+continue;
+}
+List<Action> path= new ArrayList<>(candidate.actions());
+path.add(action);
+TurnPlan plan= new TurnPlan(after,List.copyOf(path),score);
+if (after.winner()==start.active()){
+return new Result(List.of(new TurnPlan(after,plan.actions(),score,PlanFamily.LETHAL)),
+TacticalLethal.Status.FOUND,false);
+}
+if (pool !=null){
+pool.offer(plan);
+}
+insert(best,plan,start.active(),rankedLimit);
+if (after.winner() < 0){
+if (prefixes !=null){
+prefixes.offer(plan);
+if ((tradePrefix==null || score.compareTo(tradePrefix.score()) > 0)
+&& canFinishTrade(candidate.end(),plan.end(),action)){
+tradePrefix= plan;
+}
+}
+insert(next,plan,start.active(),width);
+}
+}
+}
+frontier= prefixes==null ? next : prefixes.extend(next,width,tradePrefix);
+}
+return new Result(pool==null ? best : pool.select(best,maxPlans),lethal.status(),false);
+}
+private boolean canFinishTrade(GameState before,GameState after,Action action){
+if (action.type() !=ActionType.ATTACK || action.target()==Action.HERO){
+return false;
+}
+CreatureState target= before.defender().creature(action.target());
+CreatureState first= before.actor().creature(action.source());
+if (first.abilities() !=0 || first.attack() <=0 || first.defense() > target.attack()
+|| first.attack() >=target.defense() || target.has(Ability.WARD)
+|| (after.defender().hasGuard() && !target.has(Ability.GUARD))){
+return false;
+}
+for (CreatureState second : after.actor().board){
+if (!second.ready() || second.abilities() !=0 || second.defense() > target.attack()
+|| second.attack() !=target.defense() - first.attack()){
+continue;
+}
+for (CreatureState survivor : after.actor().board){
+if (survivor.abilities()==0 && survivor.attack()==target.defense()
+&& survivor.defense() <=target.attack()
+&& survivor.defense() > first.defense() + second.defense()){
+return true;
+}
+}
+}
+return false;
+}
+private boolean fits(List<TurnPlan> plans,CombatScore score,int active,int limit){
+return plans.size() < limit || compare(score.compareTo(plans.get(plans.size() - 1).score()),active) > 0;
+}
+private void insert(List<TurnPlan> plans,TurnPlan candidate,int active,int limit){
+int position= 0;
+while (position < plans.size()
+&& compare(candidate.score().compareTo(plans.get(position).score()),active) <=0){
+position++;
+}
+if (position < limit){
+plans.add(position,candidate);
+if (plans.size() > limit){
+plans.remove(limit);
+}
+}
+}
+private int compare(int order,int active){
+return active==0 ? order : -order;
+}
 }
 
-record DraftChoice(int index, List<DraftScore> scores) {
+record DraftChoice(int index,List<DraftScore> scores){
 }
 
-final class DraftEvaluator {
- private static final int POWER_ABILITIES = Ability.parse("WDBC");
-
- public DraftScore evaluate(CardDefinition card, DraftState deck) {
-  if (card.number() == 116 && deck.chosenCards().stream().anyMatch(picked -> picked.number() == 116)) {
-   return new DraftScore(Double.NEGATIVE_INFINITY, 0, 0, 0, 0);
-  }
-  double base = intrinsic(card);
-  double abilities = abilityValue(card);
-  int cost = card.cost();
-  int first = cost <= 1 ? 0 : cost <= 3 ? 2 : cost <= 6 ? 4 : cost <= 8 ? 7 : 9;
-  int last = first == 0 ? 1 : first == 2 ? 3 : first == 4 ? 6 : first == 7 ? 8 : 12;
-  int alreadyPicked = deck.cardsBetween(first, last);
-  double curve = switch (first) {
-   case 0 -> 1.6 - Math.min(4, alreadyPicked) * 0.35;
-   case 2 -> 1.2 - Math.min(8, alreadyPicked) * 0.18;
-   case 4 -> 0.8 - Math.min(7, alreadyPicked) * 0.20;
-   case 7 -> 0.4 - alreadyPicked * 0.65;
-   default -> -1.2 - (cost - 9) * 0.55 - alreadyPicked * 1.5;
-  };
-  int items = deck.picks() - deck.creatures();
-  double balance = 0;
-  double flexibility = 0;
-
-  if (card.type() == CardType.CREATURE) {
-   if (cost <= 3) {
-    balance += Math.max(0, 1.2 - 0.25 * (deck.creaturesAt(0)
-      + deck.creaturesAt(1) + deck.creaturesAt(2) + deck.creaturesAt(3)));
-   }
-   balance += Math.min(3, Math.max(0, items - deck.creatures()) * 0.6);
-  } else {
-   balance = Math.min(1.2, Math.max(0, 2 - items) * deck.picks() * 0.10)
-     - Math.min(3, Math.max(0, items - deck.creatures()) * 0.7);
-   if (card.type() == CardType.GREEN) {
-    flexibility -= 0.9; // Sans plateau allié, l'objet peut rester plusieurs tours en main.
-   } else {
-    if (card.defense() <= -2) {
-     flexibility += Math.max(0, 1.7 - deck.removals() * 0.55);
-    }
-    if (card.type() == CardType.BLUE) {
-     flexibility += 0.7; // L'option de cibler le joueur donne une utilisation de secours.
-    }
-   }
-  }
-  double synergy = 0;
-  if (card.type() == CardType.CREATURE || card.type() == CardType.GREEN) {
-   for (CardDefinition picked : deck.chosenCards()) {
-    synergy += card.type() == CardType.GREEN ? greenSynergy(picked, card) : greenSynergy(card, picked);
-   }
-  }
-  return new DraftScore(base, abilities, curve, balance, flexibility + Math.min(3.5, synergy));
- }
-
- public static double greenSynergy(CardDefinition creature, CardDefinition item) {
-  return creature.type() == CardType.CREATURE
-    ? greenSynergy(creature.attack(), creature.defense(), creature.abilities(), item) : 0;
- }
-
- public static double greenSynergy(int attack, int defense, int abilities, CardDefinition item) {
-  if (item.type() != CardType.GREEN) {
-   return 0;
-  }
-  if (attack == 0 && item.attack() > 0) {
-   boolean usefulTarget = Ability.WARD.in(abilities) || defense >= 5 || Ability.CHARGE.in(abilities);
-   return Math.min(3, item.attack()) * (usefulTarget ? 1.15 : 0.9);
-  }
-  if (attack >= 4 && ((defense <= 3 && item.defense() > 0)
-    || (item.abilities() & ~abilities & POWER_ABILITIES) != 0)) {
-   return 0.9;
-  }
-  return 0;
- }
-
- public double intrinsic(CardDefinition card) {
-  double effects = card.selfHealth() * 0.28 - card.enemyHealth() * 0.38 + card.draw() * 1.65;
-  return switch (card.type()) {
-   case CREATURE -> 5.0 + 0.95 * card.attack() + 0.75 * card.defense()
-     - 1.52 * card.cost() + effects - (card.attack() == 0 ? 1.5 : 0);
-   case GREEN -> 3.5 + 0.9 * card.attack() + 0.65 * card.defense() - 1.3 * card.cost() + effects;
-   case RED, BLUE -> 3.3 - 0.75 * card.attack() - 1.05 * Math.max(-10, card.defense())
-     - 1.3 * card.cost() + effects;
-  };
- }
-
- public double abilityValue(CardDefinition card) {
-  if (card.type() != CardType.CREATURE) {
-   boolean green = card.type() == CardType.GREEN;
-   return Integer.bitCount(card.abilities()) * (green ? 0.45 : 0.33)
-     + (green && card.has(Ability.DRAIN) ? 1.5 : 0);
-  }
-  int attack = card.attack();
-  int defense = card.defense();
-  double value = 0;
-  if (attack == 1) {
-   value += 0.45;
-  }
-  if (card.has(Ability.GUARD)) {
-   value += 0.8 + defense * 0.12;
-  }
-  if (card.has(Ability.CHARGE)) {
-   value += attack * 0.33;
-   if (card.cost() == 0) {
-    value += 0.8;
-   }
-  }
-  if (card.has(Ability.DRAIN)) {
-   value += attack * 0.25;
-  }
-  if (card.has(Ability.BREAKTHROUGH)) {
-   value += Math.max(0, attack - 2) * 0.2;
-  }
-  boolean valuableLethal = card.has(Ability.LETHAL) && attack > 0 && attack < 6;
-  if (valuableLethal) {
-   double lethal = Math.max(0.8, 3 - attack * 0.37);
-   value += card.cost() <= 3 ? Math.max(lethal + 1.1, 1.5 + attack * 0.19) : lethal;
-  }
-  if (card.has(Ability.WARD)) {
-   value += 1.25 + attack * 0.19;
-   if (valuableLethal || card.has(Ability.GUARD)) {
-    value += 0.8;
-   }
-  }
-  return value;
- }
+final class DraftEvaluator{
+private static final int POWER_ABILITIES= Ability.parse("WDBC");
+public DraftScore evaluate(CardDefinition card,DraftState deck){
+if (card.number()==116 && deck.chosenCards().stream().anyMatch(picked -> picked.number()==116)){
+return new DraftScore(Double.NEGATIVE_INFINITY,0,0,0,0);
+}
+double base= intrinsic(card);
+double abilities= abilityValue(card);
+int cost= card.cost();
+int first= cost <=1 ? 0 : cost <=3 ? 2 : cost <=6 ? 4 : cost <=8 ? 7 : 9;
+int last= first==0 ? 1 : first==2 ? 3 : first==4 ? 6 : first==7 ? 8 : 12;
+int alreadyPicked= deck.cardsBetween(first,last);
+double curve= switch (first){
+case 0 -> 1.6 - Math.min(4,alreadyPicked) * 0.35;
+case 2 -> 1.2 - Math.min(8,alreadyPicked) * 0.18;
+case 4 -> 0.8 - Math.min(7,alreadyPicked) * 0.20;
+case 7 -> 0.4 - alreadyPicked * 0.65;
+default -> -1.2 - (cost - 9) * 0.55 - alreadyPicked * 1.5;
+};
+int items= deck.picks() - deck.creatures();
+double balance= 0;
+double flexibility= 0;
+if (card.type()==CardType.CREATURE){
+if (cost <=3){
+balance +=Math.max(0,1.2 - 0.25 * (deck.creaturesAt(0)
++ deck.creaturesAt(1) + deck.creaturesAt(2) + deck.creaturesAt(3)));
+}
+balance +=Math.min(3,Math.max(0,items - deck.creatures()) * 0.6);
+} else{
+balance= Math.min(1.2,Math.max(0,2 - items) * deck.picks() * 0.10)
+- Math.min(3,Math.max(0,items - deck.creatures()) * 0.7);
+if (card.type()==CardType.GREEN){
+flexibility -=0.9;// Sans plateau allié, l'objet peut rester plusieurs tours en main.
+} else{
+if (card.defense() <=-2){
+flexibility +=Math.max(0,1.7 - deck.removals() * 0.55);
+}
+if (card.type()==CardType.BLUE){
+flexibility +=0.7;// L'option de cibler le joueur donne une utilisation de secours.
+}
+}
+}
+double synergy= 0;
+if (card.type()==CardType.CREATURE || card.type()==CardType.GREEN){
+for (CardDefinition picked : deck.chosenCards()){
+synergy +=card.type()==CardType.GREEN ? greenSynergy(picked,card) : greenSynergy(card,picked);
+}
+}
+return new DraftScore(base,abilities,curve,balance,flexibility + Math.min(3.5,synergy));
+}
+public static double greenSynergy(CardDefinition creature,CardDefinition item){
+return creature.type()==CardType.CREATURE
+? greenSynergy(creature.attack(),creature.defense(),creature.abilities(),item) : 0;
+}
+public static double greenSynergy(int attack,int defense,int abilities,CardDefinition item){
+if (item.type() !=CardType.GREEN){
+return 0;
+}
+if (attack==0 && item.attack() > 0){
+boolean usefulTarget= Ability.WARD.in(abilities) || defense >=5 || Ability.CHARGE.in(abilities);
+return Math.min(3,item.attack()) * (usefulTarget ? 1.15 : 0.9);
+}
+if (attack >=4 && ((defense <=3 && item.defense() > 0)
+|| (item.abilities() & ~abilities & POWER_ABILITIES) !=0)){
+return 0.9;
+}
+return 0;
+}
+public double intrinsic(CardDefinition card){
+double effects= card.selfHealth() * 0.28 - card.enemyHealth() * 0.38 + card.draw() * 1.65;
+return switch (card.type()){
+case CREATURE -> 5.0 + 0.95 * card.attack() + 0.75 * card.defense()
+- 1.52 * card.cost() + effects - (card.attack()==0 ? 1.5 : 0);
+case GREEN -> 3.5 + 0.9 * card.attack() + 0.65 * card.defense() - 1.3 * card.cost() + effects;
+case RED,BLUE -> 3.3 - 0.75 * card.attack() - 1.05 * Math.max(-10,card.defense())
+- 1.3 * card.cost() + effects;
+};
+}
+public double abilityValue(CardDefinition card){
+if (card.type() !=CardType.CREATURE){
+boolean green= card.type()==CardType.GREEN;
+return Integer.bitCount(card.abilities()) * (green ? 0.45 : 0.33)
++ (green && card.has(Ability.DRAIN) ? 1.5 : 0);
+}
+int attack= card.attack();
+int defense= card.defense();
+double value= 0;
+if (attack==1){
+value +=0.45;
+}
+if (card.has(Ability.GUARD)){
+value +=0.8 + defense * 0.12;
+}
+if (card.has(Ability.CHARGE)){
+value +=attack * 0.33;
+if (card.cost()==0){
+value +=0.8;
+}
+}
+if (card.has(Ability.DRAIN)){
+value +=attack * 0.25;
+}
+if (card.has(Ability.BREAKTHROUGH)){
+value +=Math.max(0,attack - 2) * 0.2;
+}
+boolean valuableLethal= card.has(Ability.LETHAL) && attack > 0 && attack < 6;
+if (valuableLethal){
+double lethal= Math.max(0.8,3 - attack * 0.37);
+value +=card.cost() <=3 ? Math.max(lethal + 1.1,1.5 + attack * 0.19) : lethal;
+}
+if (card.has(Ability.WARD)){
+value +=1.25 + attack * 0.19;
+if (valuableLethal || card.has(Ability.GUARD)){
+value +=0.8;
+}
+}
+return value;
+}
 }
 
-record DraftScore(double base, double abilities, double curve, double balance, double flexibility) {
- public double total() {
-  return base + abilities + curve + balance + flexibility;
- }
+record DraftScore(double base,double abilities,double curve,double balance,double flexibility){
+public double total(){
+return base + abilities + curve + balance + flexibility;
+}
 }
 
-final class DraftState {
- private final List<CardDefinition> picks = new ArrayList<>();
- private final List<List<CardDefinition>> offers = new ArrayList<>();
- private final Map<Integer, CardDefinition> seenInHand = new HashMap<>();
- private final Map<Integer, Integer> enemyRevealed = new LinkedHashMap<>();
- private final int[] creatureCurve = new int[13];
- private final int[] manaCurve = new int[13];
- private int creatures;
- private int removals;
-
- public void record(List<CardDefinition> offer, CardDefinition chosen) {
-  offers.add(List.copyOf(offer));
-  picks.add(chosen);
-  manaCurve[chosen.cost()]++;
-  if (chosen.type() == CardType.CREATURE) {
-   creatures++;
-   creatureCurve[chosen.cost()]++;
-  } else if (chosen.type() != CardType.GREEN && chosen.defense() <= -2) {
-   removals++;
-  }
- }
-
- public int picks() {
-  return picks.size();
- }
-
- public int creatures() {
-  return creatures;
- }
-
- public int removals() {
-  return removals;
- }
-
- public int creaturesAt(int cost) {
-  return creatureCurve[cost];
- }
-
- public int cardsBetween(int minimum, int maximum) {
-  int total = 0;
-  for (int cost = minimum; cost <= maximum; cost++) {
-   total += manaCurve[cost];
-  }
-  return total;
- }
-
- public List<List<CardDefinition>> offers() {
-  return offers;
- }
-
- public List<CardDefinition> chosenCards() {
-  return List.copyOf(picks);
- }
-
- public Map<Integer, Integer> enemyRevealed() {
-  return enemyRevealed;
- }
-
- public void observe(List<CardInstance> hand, List<Integer> played) {
-  for (CardInstance card : hand) {
-   seenInHand.putIfAbsent(card.id(), card.definition());
-  }
-  for (int number : played) {
-   enemyRevealed.merge(number, 1, Integer::sum);
-  }
- }
-
- public List<CardDefinition> remainingDeck() {
-  List<CardDefinition> remaining = new ArrayList<>(picks);
-  for (CardDefinition card : seenInHand.values()) {
-   remaining.remove(card);
-  }
-  return remaining;
- }
+final class DraftState{
+private final List<CardDefinition> picks= new ArrayList<>();
+private final List<List<CardDefinition>> offers= new ArrayList<>();
+private final Map<Integer,CardDefinition> seenInHand= new HashMap<>();
+private final Map<Integer,Integer> enemyRevealed= new LinkedHashMap<>();
+private final int[] creatureCurve= new int[13];
+private final int[] manaCurve= new int[13];
+private int creatures;
+private int removals;
+public void record(List<CardDefinition> offer,CardDefinition chosen){
+offers.add(List.copyOf(offer));
+picks.add(chosen);
+manaCurve[chosen.cost()]++;
+if (chosen.type()==CardType.CREATURE){
+creatures++;
+creatureCurve[chosen.cost()]++;
+} else if (chosen.type() !=CardType.GREEN && chosen.defense() <=-2){
+removals++;
+}
+}
+public int picks(){
+return picks.size();
+}
+public int creatures(){
+return creatures;
+}
+public int removals(){
+return removals;
+}
+public int creaturesAt(int cost){
+return creatureCurve[cost];
+}
+public int cardsBetween(int minimum,int maximum){
+int total= 0;
+for (int cost= minimum;cost <=maximum;cost++){
+total +=manaCurve[cost];
+}
+return total;
+}
+public List<List<CardDefinition>> offers(){
+return offers;
+}
+public List<CardDefinition> chosenCards(){
+return List.copyOf(picks);
+}
+public Map<Integer,Integer> enemyRevealed(){
+return enemyRevealed;
+}
+public void observe(List<CardInstance> hand,List<Integer> played){
+for (CardInstance card : hand){
+seenInHand.putIfAbsent(card.id(),card.definition());
+}
+for (int number : played){
+enemyRevealed.merge(number,1,Integer::sum);
+}
+}
+public List<CardDefinition> remainingDeck(){
+List<CardDefinition> remaining= new ArrayList<>(picks);
+for (CardDefinition card : seenInHand.values()){
+remaining.remove(card);
+}
+return remaining;
+}
 }
 
-final class DraftStrategy {
- private final DraftEvaluator evaluator = new DraftEvaluator();
-
- public DraftChoice choose(List<CardDefinition> offer, DraftState deck) {
-  return choose(offer, deck, Long.MAX_VALUE);
- }
-
- public DraftChoice choose(List<CardDefinition> offer, DraftState deck, long deadline) {
-  List<DraftScore> scores = new ArrayList<>(offer.size());
-  int best = 0;
-  for (int i = 0; i < offer.size(); i++) {
-   if (i > 0 && scores.get(best).total() != Double.NEGATIVE_INFINITY
-     && System.nanoTime() >= deadline) {
-    break;
-   }
-   DraftScore score = evaluator.evaluate(offer.get(i), deck);
-   scores.add(score);
-   if (score.total() > scores.get(best).total()) {
-    best = i;
-   }
-  }
-  deck.record(offer, offer.get(best));
-  return new DraftChoice(best, scores);
- }
+final class DraftStrategy{
+private final DraftEvaluator evaluator= new DraftEvaluator();
+public DraftChoice choose(List<CardDefinition> offer,DraftState deck){
+return choose(offer,deck,Long.MAX_VALUE);
+}
+public DraftChoice choose(List<CardDefinition> offer,DraftState deck,long deadline){
+List<DraftScore> scores= new ArrayList<>(offer.size());
+int best= 0;
+for (int i= 0;i < offer.size();i++){
+if (i > 0 && scores.get(best).total() !=Double.NEGATIVE_INFINITY
+&& System.nanoTime() >=deadline){
+break;
+}
+DraftScore score= evaluator.evaluate(offer.get(i),deck);
+scores.add(score);
+if (score.total() > scores.get(best).total()){
+best= i;
+}
+}
+deck.record(offer,offer.get(best));
+return new DraftChoice(best,scores);
+}
 }
 
-final class ActionFormatter {
- public String battle(List<Action> actions) {
-  if (actions.isEmpty()) {
-   return "PASS";
-  }
-  StringJoiner output = new StringJoiner(";");
-  for (Action action : actions) {
-   output.add(action.type() + " " + action.source()
-     + (action.type() == ActionType.SUMMON ? "" : " " + action.target()));
-  }
-  return output.toString();
- }
+final class ActionFormatter{
+public String battle(List<Action> actions){
+if (actions.isEmpty()){
+return "PASS";
+}
+StringJoiner output= new StringJoiner(";");
+for (Action action : actions){
+output.add(action.type() + " " + action.source()
++ (action.type()==ActionType.SUMMON ? "" : " " + action.target()));
+}
+return output.toString();
+}
 }
 
-final class BotDiagnostics {
- private static final int MAX_REJECTED_LINES = 3;
- private final ActionFormatter formatter = new ActionFormatter();
- private final HealthRules healthRules = new HealthRules();
-
- public void draft(int pick, List<CardDefinition> offer, DraftChoice choice) {
-  StringBuilder message = new StringBuilder("[draft ").append(pick).append("] ");
-  for (int i = 0; i < choice.scores().size(); i++) {
-   CardDefinition card = offer.get(i);
-   DraftScore score = choice.scores().get(i);
-   if (i != 0) {
-    message.append(" | ");
-   }
-   message.append(i == choice.index() ? "*" : "").append(i).append(" #").append(card.number())
-     .append(' ').append(card.type()).append('/').append(card.cost())
-     .append(" total=").append(round(score.total())).append(" [base=").append(round(score.base()))
-     .append(" cap=").append(round(score.abilities())).append(" courbe=").append(round(score.curve()))
-     .append(" deck=").append(round(score.balance())).append(" souplesse=")
-     .append(round(score.flexibility())).append(']');
-  }
-  if (choice.scores().size() < offer.size()) {
-   message.append(" | chrono");
-  }
-  System.err.println(message);
- }
-
- public void battle(GameState state, BattleDecision decision, String commands) {
-  GameState after = decision.chosen().plan().end();
-  System.err.println("[combat " + (state.ply() / 2 + 1) + "] profondeur=" + decision.depth()
-    + "/" + CombatPlanner.MAX_DEPTH + " états=" + decision.nodes() + " temps="
-    + decision.elapsedMillis() + "ms" + (decision.cutoff().isEmpty() ? "" : " arrêt=" + decision.cutoff())
-    + " tours tronqués=" + decision.truncatedTurns()
-    + " finalistes=" + decision.comparisons().size()
-    + " famille=" + decision.chosen().plan().family()
-    + " mana=" + state.ally().mana + " PV=" + state.ally().health + "/" + state.enemy().health
-    + " plateau=" + state.ally().board.size() + "/" + state.enemy().board.size()
-    + " → " + after.ally().board.size() + "/" + after.enemy().board.size()
-    + " PV simulés=" + after.ally().health + "/" + after.enemy().health
-    + " " + score(decision.chosen().score()) + " | " + commands);
-  System.err.println("[entrée] nous " + resources(state.ally()) + " main=" + hand(state.ally())
-    + " plateau=" + board(state.ally()) + " | adversaire " + resources(state.enemy())
-    + " main=" + state.enemy().handSize() + " plateau=" + board(state.enemy()));
-  if (after.winner() == 0) {
-   System.err.println("[combat] Coup fatal vérifié sur les cartes visibles.");
-  } else if (after.winner() < 0 && healthRules.healthAfterDraw(after.enemy(), after.ply() + 1) == 0) {
-   System.err.println("[combat] Victoire par fatigue prévue avant la première action adverse.");
-  } else if (after.winner() < 0 && !after.enemy().hasGuard()) {
-   int unusedDamage = 0;
-   for (CreatureState creature : after.ally().board) {
-    if (creature.ready()) {
-     unusedDamage += creature.attack();
-    }
-   }
-   if (unusedDamage > 0) {
-    System.err.println("[combat] Dégâts directs laissés disponibles : " + unusedDamage);
-   }
-  }
-
-  for (ScenarioResult scenario : decision.chosen().scenarios()) {
-   StringBuilder message = new StringBuilder("[projection ").append(scenario.scenario().label()).append("] ");
-   if (!scenario.scenario().enemyHand().isEmpty()) {
-    message.append("main hypothétique=").append(guessedHand(scenario.scenario().enemyHand())).append(" | ");
-   }
-   GameState previous = scenario.line().turn().end();
-   for (SearchLine line = scenario.line().continuation(); line != null; line = line.continuation()) {
-    GameState end = line.turn().end();
-    var cards = scenario.scenario().drawsForNext(previous);
-    int drawn = previous.defender().deck - end.actor().deck;
-    if (drawn > 0 && !cards.isEmpty()) {
-     message.append("pioche=").append(guessedCards(cards, Math.min(drawn, cards.size()),
-       -1000 - end.ply() * 16)).append(' ');
-    }
-    message.append(end.active() == 0 ? "nous " : "adversaire ")
-      .append(formatter.battle(line.turn().actions())).append(" PV=")
-      .append(end.ally().health).append('/').append(end.enemy().health).append(" | ");
-    previous = end;
-   }
-   message.append(score(scenario.line().score()));
-   System.err.println(message);
-  }
-  if (decision.chosen().lethalInconclusive()) {
-   System.err.println("[combat] Recherche de létal adverse visible incomplète.");
-  }
-  int count = Math.min(MAX_REJECTED_LINES + 1, decision.comparisons().size());
-  for (int i = 1; i < count; i++) {
-   PlanAssessment alternative = decision.comparisons().get(i);
-   System.err.println("[option rejetée] " + alternative.plan().family()
-     + " " + score(alternative.score()) + " | " + formatter.battle(alternative.plan().actions())
-     + " | plateau après riposte visible=" + alternative.visibleReply().board()
-     + firstLossReason(alternative));
-  }
- }
-
- private String firstLossReason(PlanAssessment plan) {
-  if (!plan.firstReplyLethal()) {
-   return "";
-  }
-  for (ScenarioResult scenario : plan.scenarios()) {
-   SearchLine reply = scenario.line().continuation();
-   if (reply != null && reply.turn().score().outcome() < 0) {
-    return " | létal dès la riposte (" + scenario.scenario().label() + ") "
-      + formatter.battle(reply.turn().actions());
-   }
-  }
-  return " | létal constaté à la première riposte";
- }
-
- private String resources(PlayerState side) {
-  return "PV=" + side.health + " mana=" + side.mana + "/" + side.maxMana
-    + " deck=" + side.deck + " rune=" + side.rune + " pioche=" + side.nextDraw;
- }
-
- private String hand(PlayerState side) {
-  StringJoiner summary = new StringJoiner(",", "[", "]");
-  for (var instance : side.hand) {
-   var card = instance.definition();
-   summary.add(instance.id() + ":#" + card.number() + "/" + card.cost());
-  }
-  return summary.toString();
- }
-
- private String board(PlayerState side) {
-  StringJoiner summary = new StringJoiner(",", "[", "]");
-  for (var card : side.board) {
-   summary.add(card.id() + ":" + card.attack() + "/" + card.defense() + Ability.format(card.abilities()));
-  }
-  return summary.toString();
- }
-
- private String guessedHand(List<CardDefinition> cards) {
-  return guessedCards(cards, cards.size(), -100);
- }
-
- private String guessedCards(List<CardDefinition> cards, int count, int firstId) {
-  StringJoiner summary = new StringJoiner(",", "[", "]");
-  for (int i = 0; i < count; i++) {
-   summary.add((firstId - i) + ":#" + cards.get(i).number());
-  }
-  return summary.toString();
- }
-
- private String score(CombatScore score) {
-  return "issue=" + score.outcome() + " priorité_fin=" + score.endPriority() + " sécurité=" + score.safety()
-    + " plateau=" + score.board() + " pression+ressources=" + score.pressure();
- }
-
- private double round(double value) {
-  return Math.round(value * 10) / 10.0;
- }
+final class BotDiagnostics{
+private static final int MAX_REJECTED_LINES= 3;
+private final ActionFormatter formatter= new ActionFormatter();
+private final HealthRules healthRules= new HealthRules();
+public void draft(int pick,List<CardDefinition> offer,DraftChoice choice){
+StringBuilder message= new StringBuilder("[draft ").append(pick).append("] ");
+for (int i= 0;i < choice.scores().size();i++){
+CardDefinition card= offer.get(i);
+DraftScore score= choice.scores().get(i);
+if (i !=0){
+message.append(" | ");
+}
+message.append(i==choice.index() ? "*" : "").append(i).append(" #").append(card.number())
+.append(' ').append(card.type()).append('/').append(card.cost())
+.append(" total=").append(round(score.total())).append(" [base=").append(round(score.base()))
+.append(" cap=").append(round(score.abilities())).append(" courbe=").append(round(score.curve()))
+.append(" deck=").append(round(score.balance())).append(" souplesse=")
+.append(round(score.flexibility())).append(']');
+}
+if (choice.scores().size() < offer.size()){
+message.append(" | chrono");
+}
+System.err.println(message);
+}
+public void battle(GameState state,BattleDecision decision,String commands,long responseMicros){
+GameState after= decision.chosen().plan().end();
+var cuts= decision.truncations();
+long checked= decision.comparisons().stream().filter(plan -> !plan.lethalInconclusive()).count();
+System.err.println("[combat " + (state.ply() / 2 + 1) + "] profondeur=" + decision.depth()
++ "/" + CombatPlanner.MAX_DEPTH + " états=" + decision.nodes() + " temps="
++ decision.elapsedMillis() + "ms" + (decision.cutoff().isEmpty() ? "" : " arrêt=" + decision.cutoff())
++ " tours tronqués=" + decision.truncatedTurns()
++ " [quota_local=" + cuts.localQuota() + " phase=" + cuts.phaseDeadline()
++ " chrono_global=" + cuts.globalTime() + " quota_global=" + cuts.globalQuota() + "]"
++ " envoi=" + responseMicros + "us"
++ " letal_visible_verifie=" + checked + "/" + decision.comparisons().size()
++ (decision.hiddenComparison().isEmpty() ? "" : " main_cachee=" + decision.hiddenComparison())
++ " finalistes=" + decision.comparisons().size()
++ " profondeur3=" + decision.comparisons().stream().filter(plan -> plan.depth()==3).count()
++ " famille=" + decision.chosen().plan().family()
++ " mana=" + state.ally().mana + " PV=" + state.ally().health + "/" + state.enemy().health
++ " plateau=" + state.ally().board.size() + "/" + state.enemy().board.size()
++ " → " + after.ally().board.size() + "/" + after.enemy().board.size()
++ " PV simulés=" + after.ally().health + "/" + after.enemy().health
++ " " + score(decision.chosen().score()) + " | " + commands);
+System.err.println("[entrée] nous " + resources(state.ally()) + " main=" + hand(state.ally())
++ " plateau=" + board(state.ally()) + " | adversaire " + resources(state.enemy())
++ " main=" + state.enemy().handSize() + " plateau=" + board(state.enemy()));
+if (after.winner() < 0 && healthRules.healthAfterDraw(after.enemy(),after.ply() + 1)==0){
+System.err.println("[combat] Victoire par fatigue prévue avant la première action adverse.");
+} else if (after.winner() < 0 && !after.enemy().hasGuard()){
+int unusedDamage= 0;
+for (CreatureState creature : after.ally().board){
+if (creature.ready()){
+unusedDamage +=creature.attack();
+}
+}
+if (unusedDamage > 0){
+System.err.println("[combat] Dégâts directs laissés disponibles : " + unusedDamage);
+}
+}
+int count= Math.min(MAX_REJECTED_LINES + 1,decision.comparisons().size());
+for (int i= 0;i < count;i++){
+describeAssessment(i + 1,decision.comparisons().get(i),
+decision.hiddenComparison().startsWith("comparee"));
+}
+}
+private void describeAssessment(int rank,PlanAssessment assessment,boolean hiddenRanking){
+StringBuilder detail= new StringBuilder("[score ").append(rank).append("] profondeur=")
+.append(assessment.depth()).append(" letal_visible=")
+.append(assessment.firstReplyLethal() ? "trouve"
+: assessment.lethalInconclusive() ? "incomplet" : "ecarte")
+.append(" classement=").append(assessment.scenarios().size() > 1 ? "ajuste"
+: hiddenRanking ? "hors_selection" : "visible")
+.append(" plateau_fin_du_coup=").append(assessment.plan().score().board());
+if (!assessment.scenarios().isEmpty()){
+detail.append(" pv_apres_attaques_plateau=").append(assessment.faceHealth())
+.append(" securite=").append(assessment.score().safety())
+.append(" plateau_riposte=").append(assessment.visibleReply().board())
+.append(" plateau_projection=").append(assessment.scenarios().get(0).line().score().board())
+.append(" penalite=").append(assessment.boardPenalty())
+.append(" plateau_visible=").append(assessment.visibleBoard())
+.append(" ajustement_main_cachee=").append(assessment.score().board() - assessment.visibleBoard());
+}
+detail.append(" plateau_final=").append(assessment.score().board())
+.append(" | ").append(assessment.plan().family())
+.append(" ").append(formatter.battle(assessment.plan().actions()));
+System.err.println(detail);
+for (ScenarioResult scenario : assessment.scenarios()){
+StringBuilder message= new StringBuilder("[projection ").append(scenario.scenario().label()).append(" ").append(rank).append("] ");
+if (!scenario.scenario().enemyHand().isEmpty()){
+message.append("main hypothétique=").append(guessedHand(scenario.scenario().enemyHand())).append(" | ");
+}
+GameState previous= scenario.line().turn().end();
+for (SearchLine line= scenario.line().continuation();line !=null;line= line.continuation()){
+GameState end= line.turn().end();
+var cards= scenario.scenario().drawsForNext(previous);
+int drawn= previous.defender().deck - end.actor().deck;
+if (drawn > 0 && !cards.isEmpty()){
+message.append("pioche=").append(guessedCards(cards,Math.min(drawn,cards.size()),
+-1000 - end.ply() * 16)).append(' ');
+}
+message.append(end.active()==0 ? "nous " : "adversaire ")
+.append(formatter.battle(line.turn().actions())).append(" PV=")
+.append(end.ally().health).append('/').append(end.enemy().health).append(" | ");
+previous= end;
+}
+message.append(score(scenario.line().score()));
+System.err.println(message);
+}
+}
+private String resources(PlayerState side){
+return "PV=" + side.health + " mana=" + side.mana + "/" + side.maxMana
++ " deck=" + side.deck + " rune=" + side.rune + " pioche=" + side.nextDraw;
+}
+private String hand(PlayerState side){
+StringJoiner summary= new StringJoiner(",","[","]");
+for (var instance : side.hand){
+var card= instance.definition();
+summary.add(instance.id() + ":#" + card.number() + "/" + card.cost());
+}
+return summary.toString();
+}
+private String board(PlayerState side){
+StringJoiner summary= new StringJoiner(",","[","]");
+for (var card : side.board){
+summary.add(card.id() + ":" + card.attack() + "/" + card.defense() + Ability.format(card.abilities()));
+}
+return summary.toString();
+}
+private String guessedHand(List<CardDefinition> cards){
+return guessedCards(cards,cards.size(),-100);
+}
+private String guessedCards(List<CardDefinition> cards,int count,int firstId){
+StringJoiner summary= new StringJoiner(",","[","]");
+for (int i= 0;i < count;i++){
+summary.add((firstId - i) + ":#" + cards.get(i).number());
+}
+return summary.toString();
+}
+private String score(CombatScore score){
+return "issue=" + score.outcome() + " priorité_fin=" + score.endPriority() + " sécurité=" + score.safety()
++ " plateau=" + score.board() + " pression+ressources=" + score.pressure();
+}
+private double round(double value){
+return Math.round(value * 10) / 10.0;
+}
 }
 
-record ParsedTurn(List<CardDefinition> offer, GameState battle, List<Integer> enemyPlayed) {
- public boolean isDraft() {
-  return battle == null;
- }
+record ParsedTurn(List<CardDefinition> offer,GameState battle,List<Integer> enemyPlayed){
+public boolean isDraft(){
+return battle==null;
+}
 }
 
-final class TurnInput {
- private final BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
- private StringTokenizer tokens = new StringTokenizer("");
-
- public boolean startTurn() throws IOException {
-  String line = reader.readLine();
-  if (line == null) {
-   return false;
-  }
-  tokens = new StringTokenizer(line);
-  return true;
- }
-
- public int nextInt() throws IOException {
-  return Integer.parseInt(next());
- }
-
- public String next() throws IOException {
-  while (!tokens.hasMoreTokens()) {
-   tokens = new StringTokenizer(readLine());
-  }
-  return tokens.nextToken();
- }
-
- public String readLine() throws IOException {
-  String line = reader.readLine();
-  if (line == null) {
-   throw new EOFException("Tour CodinGame incomplet");
-  }
-  return line;
- }
+final class TurnInput{
+private final BufferedReader reader= new BufferedReader(new InputStreamReader(System.in));
+private StringTokenizer tokens= new StringTokenizer("");
+public boolean startTurn() throws IOException{
+String line= reader.readLine();
+if (line==null){
+return false;
+}
+tokens= new StringTokenizer(line);
+return true;
+}
+public int nextInt() throws IOException{
+return Integer.parseInt(next());
+}
+public String next() throws IOException{
+while (!tokens.hasMoreTokens()){
+tokens= new StringTokenizer(readLine());
+}
+return tokens.nextToken();
+}
+public String readLine() throws IOException{
+String line= reader.readLine();
+if (line==null){
+throw new EOFException("Tour CodinGame incomplet");
+}
+return line;
+}
 }
 
-final class TurnParser {
- private int battleTurns;
- private boolean second;
- private boolean allyBonus;
- private boolean enemyBonus;
- private final Map<Integer, CardDefinition> draftCards = new HashMap<>();
-
- public ParsedTurn read(TurnInput input) throws IOException {
-  PlayerState ally = readPlayer(input);
-  PlayerState enemy = readPlayer(input);
-  enemy.hiddenHand = input.nextInt();
-  int actions = input.nextInt();
-  List<Integer> played = new ArrayList<>();
-  int enemySpent = 0;
-  boolean knownSpend = true;
-
-  for (int i = 0; i < actions; i++) {
-   StringTokenizer tokens = new StringTokenizer(input.readLine());
-   int number = Integer.parseInt(tokens.nextToken());
-   String verb = tokens.nextToken();
-   if (verb.equals("SUMMON") || verb.equals("USE")) {
-    played.add(number);
-    CardDefinition revealed = draftCards.get(number);
-    if (revealed == null) {
-     knownSpend = false;
-    } else {
-     enemySpent += revealed.cost();
-    }
-   }
-  }
-
-  boolean draft = ally.mana == 0;
-  int count = input.nextInt();
-  List<CardDefinition> offer = new ArrayList<>(draft ? count : 0);
-  for (int i = 0; i < count; i++) {
-   int number = input.nextInt();
-   int id = input.nextInt();
-   int location = input.nextInt();
-   CardDefinition card = readCard(input, number);
-   if (draft) {
-    offer.add(card);
-    draftCards.put(card.number(), card);
-   } else if (location == 0) {
-    ally.hand.add(new CardInstance(id, card));
-   } else {
-    PlayerState owner = location == 1 ? ally : enemy;
-    owner.addCreature(new CreatureState(id, card.attack(), card.defense(), card.abilities(),
-      false, false, card.cost()));
-   }
-  }
-  if (draft) {
-   return new ParsedTurn(List.copyOf(offer), null, List.of());
-  }
-
-  if (battleTurns == 0) {
-   second = ally.mana == 2;
-   allyBonus = second;
-   enemyBonus = !second;
-  }
-  int allyBase = Math.min(battleTurns + 1, 12);
-  int enemyBase = Math.min(battleTurns + (second ? 1 : 0), 12);
-  allyBonus &= ally.mana > allyBase;
-  if (battleTurns > 0 || second) {
-   enemyBonus &= enemy.mana > enemyBase;
-  }
-  ally.bonusMana = allyBonus;
-  enemy.bonusMana = enemyBonus;
-  if (knownSpend) {
-   enemy.mana = Math.max(0, enemy.maxMana - enemySpent);
-  }
-  ally.nextDraw = 1;
-  GameState battle = new GameState(ally, enemy, 0, battleTurns * 2 + (second ? 1 : 0));
-  battleTurns++;
-  return new ParsedTurn(List.of(), battle, List.copyOf(played));
- }
-
- private static PlayerState readPlayer(TurnInput input) throws IOException {
-  return new PlayerState(input.nextInt(), input.nextInt(), input.nextInt(), input.nextInt(), input.nextInt());
- }
-
- private static CardDefinition readCard(TurnInput input, int number) throws IOException {
-  CardType type = CardType.values()[input.nextInt()];
-  int cost = input.nextInt();
-  int attack = input.nextInt();
-  int defense = input.nextInt();
-  int abilities = Ability.parse(input.next());
-  return new CardDefinition(number, type, cost, attack, defense, abilities,
-    input.nextInt(), input.nextInt(), input.nextInt());
- }
+final class TurnParser{
+private int battleTurns;
+private boolean second;
+private boolean allyBonus;
+private boolean enemyBonus;
+private final Map<Integer,CardDefinition> draftCards= new HashMap<>();
+public ParsedTurn read(TurnInput input) throws IOException{
+PlayerState ally= readPlayer(input);
+PlayerState enemy= readPlayer(input);
+enemy.hiddenHand= input.nextInt();
+int actions= input.nextInt();
+List<Integer> played= new ArrayList<>();
+int enemySpent= 0;
+boolean knownSpend= true;
+for (int i= 0;i < actions;i++){
+StringTokenizer tokens= new StringTokenizer(input.readLine());
+int number= Integer.parseInt(tokens.nextToken());
+String verb= tokens.nextToken();
+if (verb.equals("SUMMON") || verb.equals("USE")){
+played.add(number);
+CardDefinition revealed= draftCards.get(number);
+if (revealed==null){
+knownSpend= false;
+} else{
+enemySpent +=revealed.cost();
+}
+}
+}
+boolean draft= ally.mana==0;
+int count= input.nextInt();
+List<CardDefinition> offer= new ArrayList<>(draft ? count : 0);
+for (int i= 0;i < count;i++){
+int number= input.nextInt();
+int id= input.nextInt();
+int location= input.nextInt();
+CardDefinition card= readCard(input,number);
+if (draft){
+offer.add(card);
+draftCards.put(card.number(),card);
+} else if (location==0){
+ally.hand.add(new CardInstance(id,card));
+} else{
+PlayerState owner= location==1 ? ally : enemy;
+owner.addCreature(new CreatureState(id,card.attack(),card.defense(),card.abilities(),
+false,false,card.cost()));
+}
+}
+if (draft){
+return new ParsedTurn(List.copyOf(offer),null,List.of());
+}
+if (battleTurns==0){
+second= ally.mana==2;
+allyBonus= second;
+enemyBonus= !second;
+}
+int allyBase= Math.min(battleTurns + 1,12);
+int enemyBase= Math.min(battleTurns + (second ? 1 : 0),12);
+allyBonus &=ally.mana > allyBase;
+if (battleTurns > 0 || second){
+enemyBonus &=enemy.mana > enemyBase;
+}
+ally.bonusMana= allyBonus;
+enemy.bonusMana= enemyBonus;
+if (knownSpend){
+enemy.mana= Math.max(0,enemy.maxMana - enemySpent);
+}
+ally.nextDraw= 1;
+GameState battle= new GameState(ally,enemy,0,battleTurns * 2 + (second ? 1 : 0));
+battleTurns++;
+return new ParsedTurn(List.of(),battle,List.copyOf(played));
+}
+private static PlayerState readPlayer(TurnInput input) throws IOException{
+return new PlayerState(input.nextInt(),input.nextInt(),input.nextInt(),input.nextInt(),input.nextInt());
+}
+private static CardDefinition readCard(TurnInput input,int number) throws IOException{
+CardType type= CardType.values()[input.nextInt()];
+int cost= input.nextInt();
+int attack= input.nextInt();
+int defense= input.nextInt();
+int abilities= Ability.parse(input.next());
+return new CardDefinition(number,type,cost,attack,defense,abilities,
+input.nextInt(),input.nextInt(),input.nextInt());
+}
 }
 
-enum Ability {
- BREAKTHROUGH('B'), CHARGE('C'), DRAIN('D'), GUARD('G'), LETHAL('L'), WARD('W');
-
- private final char symbol;
- private final int bit = 1 << ordinal();
-
- Ability(char symbol) {
-  this.symbol = symbol;
- }
-
- public boolean in(int mask) {
-  return (mask & bit) != 0;
- }
-
- public int removeFrom(int mask) {
-  return mask & ~bit;
- }
-
- public static String format(int mask) {
-  StringBuilder text = new StringBuilder(6);
-  for (Ability ability : values()) {
-   text.append(ability.in(mask) ? ability.symbol : '-');
-  }
-  return text.toString();
- }
-
- public static int parse(String text) {
-  int mask = 0;
-  for (Ability ability : values()) {
-   if (text.indexOf(ability.symbol) >= 0) {
-    mask |= ability.bit;
-   }
-  }
-  return mask;
- }
+enum Ability{
+BREAKTHROUGH('B'),CHARGE('C'),DRAIN('D'),GUARD('G'),LETHAL('L'),WARD('W');
+private final char symbol;
+private final int bit= 1 << ordinal();
+Ability(char symbol){
+this.symbol= symbol;
+}
+public boolean in(int mask){
+return (mask & bit) !=0;
+}
+public int removeFrom(int mask){
+return mask & ~bit;
+}
+public static String format(int mask){
+StringBuilder text= new StringBuilder(6);
+for (Ability ability : values()){
+text.append(ability.in(mask) ? ability.symbol : '-');
+}
+return text.toString();
+}
+public static int parse(String text){
+int mask= 0;
+for (Ability ability : values()){
+if (text.indexOf(ability.symbol) >=0){
+mask |=ability.bit;
+}
+}
+return mask;
+}
 }
 
-record CardDefinition(int number, CardType type, int cost, int attack, int defense,
-        int abilities, int selfHealth, int enemyHealth, int draw) {
- public boolean has(Ability ability) {
-  return ability.in(abilities);
- }
+record CardDefinition(int number,CardType type,int cost,int attack,int defense,
+int abilities,int selfHealth,int enemyHealth,int draw){
+public boolean has(Ability ability){
+return ability.in(abilities);
+}
 }
 
-record CardInstance(int id, CardDefinition definition) {
+record CardInstance(int id,CardDefinition definition){
 }
 
-enum CardType {
- CREATURE, GREEN, RED, BLUE
+enum CardType{
+CREATURE,GREEN,RED,BLUE
 }
 
-record CreatureState(int id, int attack, int defense, int abilities, boolean summoned, boolean attacked,
-       int cost) {
- public CreatureState(int id, int attack, int defense, int abilities, boolean summoned, boolean attacked) {
-  this(id, attack, defense, abilities, summoned, attacked, -1);
- }
- public boolean has(Ability ability) {
-  return ability.in(abilities);
- }
-
- public boolean ready() {
-  return !attacked && (!summoned || has(Ability.CHARGE));
- }
-
- public CreatureState withStats(int newAttack, int newDefense, int newAbilities) {
-  return new CreatureState(id, newAttack, newDefense, newAbilities, summoned, attacked, cost);
- }
-
- public CreatureState afterAttack() {
-  return new CreatureState(id, attack, defense, abilities, summoned, true, cost);
- }
-
- public CreatureState refreshed() {
-  return new CreatureState(id, attack, defense, abilities, false, false, cost);
- }
+record CreatureState(int id,int attack,int defense,int abilities,boolean summoned,boolean attacked,
+int cost){
+public CreatureState(int id,int attack,int defense,int abilities,boolean summoned,boolean attacked){
+this(id,attack,defense,abilities,summoned,attacked,-1);
+}
+public boolean has(Ability ability){
+return ability.in(abilities);
+}
+public boolean ready(){
+return !attacked && (!summoned || has(Ability.CHARGE));
+}
+public CreatureState withStats(int newAttack,int newDefense,int newAbilities){
+return new CreatureState(id,newAttack,newDefense,newAbilities,summoned,attacked,cost);
+}
+public CreatureState afterAttack(){
+return new CreatureState(id,attack,defense,abilities,summoned,true,cost);
+}
+public CreatureState refreshed(){
+return new CreatureState(id,attack,defense,abilities,false,false,cost);
+}
 }
 
-record GameState(PlayerState ally, PlayerState enemy, int active, int ply) {
- public PlayerState actor() {
-  return active == 0 ? ally : enemy;
- }
-
- public PlayerState defender() {
-  return active == 0 ? enemy : ally;
- }
-
- public GameState copy() {
-  return new GameState(ally.copy(), enemy.copy(), active, ply);
- }
-
- public int winner() {
-  if (defender().health <= 0) {
-   return active;
-  }
-  if (actor().health <= 0) {
-   return 1 - active;
-  }
-  return -1;
- }
+record GameState(PlayerState ally,PlayerState enemy,int active,int ply){
+public PlayerState actor(){
+return active==0 ? ally : enemy;
+}
+public PlayerState defender(){
+return active==0 ? enemy : ally;
+}
+public GameState copy(){
+return new GameState(ally.copy(),enemy.copy(),active,ply);
+}
+public int winner(){
+if (defender().health <=0){
+return active;
+}
+if (actor().health <=0){
+return 1 - active;
+}
+return -1;
+}
 }
 
-final class PlayerState {
- public static final int BOARD_LIMIT = 6;
- public static final int HAND_LIMIT = 8;
-
- public int health;
- public int mana;
- public int maxMana;
- public int deck;
- public int rune;
- public int nextDraw;
- public int runeDraw;
- public int hiddenHand;
- public boolean bonusMana;
- public final List<CardInstance> hand;
- public final List<CreatureState> board;
-
- public PlayerState(int health, int mana, int deck, int rune, int nextDraw) {
-  this.health = health;
-  this.mana = mana;
-  this.maxMana = mana;
-  this.deck = deck;
-  this.rune = rune;
-  this.nextDraw = nextDraw;
-  hand = new ArrayList<>();
-  board = new ArrayList<>();
- }
-
- private PlayerState(PlayerState original) {
-  health = original.health;
-  mana = original.mana;
-  maxMana = original.maxMana;
-  deck = original.deck;
-  rune = original.rune;
-  nextDraw = original.nextDraw;
-  runeDraw = original.runeDraw;
-  hiddenHand = original.hiddenHand;
-  bonusMana = original.bonusMana;
-  hand = new ArrayList<>(original.hand);
-  board = new ArrayList<>(original.board);
- }
-
- public PlayerState copy() {
-  return new PlayerState(this);
- }
-
- public int handSize() {
-  return hand.size() + hiddenHand;
- }
-
- public boolean hasGuard() {
-  for (CreatureState creature : board) {
-   if (creature.has(Ability.GUARD)) {
-    return true;
-   }
-  }
-  return false;
- }
-
- public CardInstance card(int id) {
-  for (CardInstance card : hand) {
-   if (card.id() == id) {
-    return card;
-   }
-  }
-  throw new IllegalArgumentException("Carte absente de la main : " + id);
- }
-
- public CreatureState creature(int id) {
-  return board.get(creatureIndex(id));
- }
-
- public void addCreature(CreatureState creature) {
-  int index = 0;
-  while (index < board.size() && board.get(index).id() < creature.id()) {
-   index++;
-  }
-  board.add(index, creature);
- }
-
- public void updateCreature(CreatureState creature) {
-  int index = creatureIndex(creature.id());
-  if (creature.defense() <= 0) {
-   board.remove(index);
-  } else {
-   board.set(index, creature);
-  }
- }
-
- private int creatureIndex(int id) {
-  for (int index = 0; index < board.size(); index++) {
-   if (board.get(index).id() == id) {
-    return index;
-   }
-  }
-  throw new IllegalArgumentException("Créature absente du plateau : " + id);
- }
+final class PlayerState{
+public static final int BOARD_LIMIT= 6;
+public static final int HAND_LIMIT= 8;
+public int health;
+public int mana;
+public int maxMana;
+public int deck;
+public int rune;
+public int nextDraw;
+public int runeDraw;
+public int hiddenHand;
+public boolean bonusMana;
+public final List<CardInstance> hand;
+public final List<CreatureState> board;
+public PlayerState(int health,int mana,int deck,int rune,int nextDraw){
+this.health= health;
+this.mana= mana;
+this.maxMana= mana;
+this.deck= deck;
+this.rune= rune;
+this.nextDraw= nextDraw;
+hand= new ArrayList<>();
+board= new ArrayList<>();
+}
+private PlayerState(PlayerState original){
+health= original.health;
+mana= original.mana;
+maxMana= original.maxMana;
+deck= original.deck;
+rune= original.rune;
+nextDraw= original.nextDraw;
+runeDraw= original.runeDraw;
+hiddenHand= original.hiddenHand;
+bonusMana= original.bonusMana;
+hand= new ArrayList<>(original.hand);
+board= new ArrayList<>(original.board);
+}
+public PlayerState copy(){
+return new PlayerState(this);
+}
+public int handSize(){
+return hand.size() + hiddenHand;
+}
+public boolean hasGuard(){
+for (CreatureState creature : board){
+if (creature.has(Ability.GUARD)){
+return true;
+}
+}
+return false;
+}
+public CardInstance card(int id){
+for (CardInstance card : hand){
+if (card.id()==id){
+return card;
+}
+}
+throw new IllegalArgumentException("Carte absente de la main : " + id);
+}
+public CreatureState creature(int id){
+return board.get(creatureIndex(id));
+}
+public void addCreature(CreatureState creature){
+int index= 0;
+while (index < board.size() && board.get(index).id() < creature.id()){
+index++;
+}
+board.add(index,creature);
+}
+public void updateCreature(CreatureState creature){
+int index= creatureIndex(creature.id());
+if (creature.defense() <=0){
+board.remove(index);
+} else{
+board.set(index,creature);
+}
+}
+private int creatureIndex(int id){
+for (int index= 0;index < board.size();index++){
+if (board.get(index).id()==id){
+return index;
+}
+}
+throw new IllegalArgumentException("Créature absente du plateau : " + id);
+}
 }

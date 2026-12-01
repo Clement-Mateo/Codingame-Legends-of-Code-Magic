@@ -2,12 +2,14 @@ package locm.combat.search;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import locm.combat.action.Action;
 import locm.combat.action.ActionType;
 import locm.combat.evaluation.CombatScore;
 import locm.combat.rules.TurnTransition;
+import locm.combat.evaluation.ThreatEvaluator;
 import locm.draft.DraftEvaluator;
 import locm.draft.DraftState;
 import locm.model.Ability;
@@ -21,9 +23,11 @@ import locm.model.PlayerState;
 public final class CombatPlanner {
     public static final int MAX_DEPTH = 3;
     private static final int FINALISTS = 15;
+    private static final int DEEP_FINALISTS = 6;
     private static final int DECIMATE = 151;
     private final TurnSearch turnSearch = new TurnSearch();
     private final TurnTransition turns = new TurnTransition();
+    private final ThreatEvaluator threats = new ThreatEvaluator();
     private final OpponentModel hidden = new OpponentModel();
 
     public BattleDecision choose(GameState position, DraftState draft, SearchBudget budget) {
@@ -39,9 +43,11 @@ public final class CombatPlanner {
             plans = List.of(turnSearch.summonFallback(plans.get(0)));
         }
         if (plans.get(0).score().outcome() > 0) {
-            return decision(List.of(unprojected(plans.get(0))), budget);
+            TurnPlan win = turnSearch.keepIdleChargesInHand(position, plans.get(0));
+            if (win.end().winner() == position.active()) {
+                return decision(List.of(unprojected(win)), budget, "");
+            }
         }
-
         plans = plans.stream().map(turnSearch::finishFreeAttacks).toList();
         long developmentPhase = budget.splitPhase(12);
         TurnPlan development;
@@ -63,71 +69,188 @@ public final class CombatPlanner {
                 break;
             }
         }
+        List<TurnPlan> reserved = plans.stream().map(plan -> turnSearch.keepIdleChargesInHand(position, plan))
+                .map(plan -> turnSearch.stripLargeWard(position, plan)).toList();
+        if (!reserved.equals(plans)) {
+            Set<List<Action>> distinct = new HashSet<>();
+            plans = reserved.stream().filter(plan -> distinct.add(plan.actions())).toList();
+        }
+        for (TurnPlan plan : plans) {
+            if (plan.score().outcome() > 0) {
+                return decision(List.of(unprojected(plan)), budget, "");
+            }
+        }
+        long tradePhase = budget.splitPhase(8);
+        List<TurnPlan> trades;
+        try {
+            trades = turnSearch.freeChargeTrades(plans, budget);
+            if (!trades.isEmpty()) {
+                Set<PositionKey> positions = new HashSet<>();
+                plans.forEach(plan -> positions.add(PositionKey.of(plan.end())));
+                List<TurnPlan> expanded = new ArrayList<>(plans);
+                trades.stream().filter(plan -> positions.add(PositionKey.of(plan.end())))
+                        .forEach(plan -> expanded.add(1, plan));
+                plans = expanded;
+            }
+        } finally {
+            budget.restorePhase(tradePhase);
+        }
         HiddenScenario visible = hidden.visible(position);
         Set<Integer> waitingForPair = waitingForPair(position, draft);
         List<PlanAssessment> assessments = new ArrayList<>(plans.size());
-        for (int index = 0; index < plans.size(); index++) {
-            TurnPlan plan = plans.get(index);
-            if (budget.expired()) {
-                assessments.add(unprojected(plan));
+        var visibleReplies = new IdentityHashMap<TurnPlan, Replies>();
+        long visiblePhase = budget.splitPhase(2);
+        try {
+            for (int index = 0; index < plans.size(); index++) {
+                TurnPlan plan = plans.get(index);
+                if (budget.expired()) {
+                    assessments.add(unprojected(plan));
+                    continue;
+                }
+                long phase = budget.splitPhase(plans.size() - index);
+                Projection projection;
+                try {
+                    Replies replies = screen(plan, visible, budget, 48, 64);
+                    visibleReplies.put(plan, replies);
+                    projection = project(replies, budget, false, false);
+                } finally {
+                    budget.restorePhase(phase);
+                }
+                assessments.add(assess(position, plan, projection, waitingForPair));
+            }
+        } finally {
+            budget.restorePhase(visiblePhase);
+        }
+
+        assessments.sort(this::compare);
+        // Approfondir les plans les mieux classes apres le controle visible.
+        var shortlist = new ArrayList<>(assessments.stream()
+                .filter(plan -> plan.depth() >= 2 && !plan.firstReplyLethal() && plan.score().outcome() == 0)
+                .limit(DEEP_FINALISTS).toList());
+        if (shortlist.size() == DEEP_FINALISTS && shortlist.stream().noneMatch(this::protects)) {
+            assessments.stream().filter(plan -> plan.depth() >= 2 && !plan.firstReplyLethal()
+                    && plan.score().outcome() == 0 && protects(plan)).findFirst()
+                    .ifPresent(plan -> shortlist.set(DEEP_FINALISTS - 1, plan));
+        }
+        for (TurnPlan trade : trades) {
+            if (shortlist.size() < DEEP_FINALISTS || shortlist.stream().anyMatch(plan -> plan.plan() == trade)) {
                 continue;
             }
-            long phase = budget.splitPhase(plans.size() - index + (draft.picks() == 0 ? 0 : 2));
-            Projection projection;
+            // Garder une variante tactique meme si son evaluation apres la seule riposte est basse.
+            for (PlanAssessment assessment : assessments) {
+                if (assessment.plan() == trade && assessment.depth() >= 2 && assessment.score().outcome() == 0
+                        && !assessment.firstReplyLethal()) {
+                    for (int slot = shortlist.size() - 1; slot >= 0; slot--) {
+                        PlanAssessment replaced = shortlist.get(slot);
+                        if (!protects(replaced) && !trades.contains(replaced.plan())) {
+                            shortlist.set(slot, assessment);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        for (int index = 0; index < shortlist.size() && !budget.expired(); index++) {
+            PlanAssessment candidate = shortlist.get(index);
+            long phase = budget.splitPhase(shortlist.size() - index + (draft.picks() > 0 ? 2 : 0));
             try {
-                projection = project(plan, visible, budget, false);
+                Replies replies = visibleReplies.get(candidate.plan());
+                if (candidate.lethalInconclusive() || replies.search().truncated()) {
+                    long retryPhase = budget.splitPhase(2);
+                    try {
+                        Replies retry = screen(candidate.plan(), visible, budget, 84, 192);
+                        if (retry.search().lethal() == TacticalLethal.Status.FOUND
+                                || (candidate.lethalInconclusive()
+                                    && retry.search().lethal() == TacticalLethal.Status.IMPOSSIBLE)
+                                || !retry.search().truncated()
+                                || retry.search().plans().get(0).score().compareTo(
+                                        replies.search().plans().get(0).score()) < 0) {
+                            replies = retry;
+                        }
+                    } finally {
+                        budget.restorePhase(retryPhase);
+                    }
+                }
+                Projection projection = project(replies, budget, true, true);
+                assessments.set(assessments.indexOf(candidate),
+                        assess(position, candidate.plan(), projection, waitingForPair));
             } finally {
                 budget.restorePhase(phase);
             }
-            assessments.add(assess(position, plan, projection, waitingForPair));
         }
 
-        if (draft.picks() > 0 && !budget.expired()
-                && assessments.stream().allMatch(assessment -> assessment.depth() == MAX_DEPTH)) {
-            refineWithHiddenCards(assessments, hidden.sampled(position, draft), budget);
-        }
         assessments.sort(this::compare);
-        return decision(assessments, budget);
+        String hiddenComparison = "";
+        if (draft.picks() > 0 && !budget.expired()) {
+            hiddenComparison = refineWithHiddenCards(assessments, hidden.sampled(position, draft), budget,
+                    position.ally().health <= 12 ? 4 : 3);
+        }
+        return decision(assessments, budget, hiddenComparison);
     }
 
-    private BattleDecision decision(List<PlanAssessment> assessments, SearchBudget budget) {
+    private boolean protects(PlanAssessment plan) {
+        return plan.plan().family() == PlanFamily.PROTECTION;
+    }
+
+    private BattleDecision decision(List<PlanAssessment> assessments, SearchBudget budget,
+                                    String hiddenComparison) {
         PlanAssessment chosen = assessments.get(0);
         return new BattleDecision(chosen, List.copyOf(assessments), chosen.depth(),
-                budget.nodes(), budget.truncatedTurns(), budget.elapsedMillis(), budget.cutoff());
+                budget.nodes(), budget.truncations(), budget.elapsedMillis(), budget.cutoff(), hiddenComparison);
     }
 
     private PlanAssessment unprojected(TurnPlan plan) {
-        return new PlanAssessment(plan, plan.score(), List.of(), false, false, false, plan.score(), 1);
+        return new PlanAssessment(plan, plan.score(), List.of(), false, plan.end().winner() < 0, false, plan.score(), 1,
+                plan.score().board(), 0, -1);
     }
 
     private record Projection(ScenarioResult result, CombatScore immediate, TacticalLethal.Status lethal, int depth,
-                              int unansweredLosses) {}
+                              int unansweredLosses, int cheapLoss) {}
 
-    private Projection project(TurnPlan plan, HiddenScenario scenario, SearchBudget budget, boolean sampled) {
+    private record Replies(HiddenScenario scenario, TurnPlan root, TurnSearch.Result search) {}
+
+    private Replies screen(TurnPlan plan, HiddenScenario scenario, SearchBudget budget,
+                           int allowance, int lethalAllowance) {
         GameState end = scenario.prepare(plan.end());
         TurnPlan root = new TurnPlan(end, plan.actions(), plan.score(), plan.family());
-        if (end.winner() >= 0) {
-            return new Projection(new ScenarioResult(scenario, new SearchLine(plan.score(), root, null)),
-                    plan.score(), TacticalLethal.Status.IMPOSSIBLE, MAX_DEPTH, 0);
-        }
-        GameState response = turns.next(end, scenario.drawsForNext(end));
-        if (budget.expired() && response.winner() < 0) {
-            return new Projection(new ScenarioResult(scenario, new SearchLine(plan.score(), root, null)),
-                    plan.score(), TacticalLethal.Status.INCONCLUSIVE, 1, 0);
-        }
+        GameState response = end.winner() >= 0 ? end : turns.next(end, scenario.drawsForNext(end));
+        return new Replies(scenario, root,
+                turnSearch.search(response, 3, 2, budget, allowance, false, lethalAllowance));
+    }
 
-        // Garder une riposte de plus pour le scénario visible, prioritaire sur le tirage hypothétique.
-        long phase = budget.splitPhase(3);
-        TurnSearch.Result replies;
-        try {
-            replies = turnSearch.search(response, sampled ? 2 : 3, sampled ? 1 : 2, budget,
-                    sampled ? 40 : 84, false);
-        } finally {
-            budget.restorePhase(phase);
+    private Projection project(Replies screened, SearchBudget budget, boolean deepen, boolean cheapTrade) {
+        HiddenScenario scenario = screened.scenario();
+        TurnPlan root = screened.root();
+        GameState end = root.end();
+        TurnSearch.Result replies = screened.search();
+        List<TurnPlan> alternatives = replies.plans();
+        int cheapLoss = 0;
+        if (cheapTrade && alternatives.get(0).score().outcome() == 0 && !budget.expired()) {
+            long phase = budget.splitPhase(4);
+            try {
+                GameState response = turns.next(end, scenario.drawsForNext(end));
+                TurnPlan trade = turnSearch.cheapKnockout(response, budget);
+                if (trade != null) {
+                    for (Action attack : trade.actions()) {
+                        if (attack.target() != Action.HERO) {
+                            cheapLoss = response.defender().creature(attack.target()).attack()
+                                    - response.actor().creature(attack.source()).attack();
+                        }
+                    }
+                    PositionKey key = PositionKey.of(trade.end());
+                    if (alternatives.stream().noneMatch(reply -> key.equals(PositionKey.of(reply.end())))) {
+                        alternatives = new ArrayList<>(alternatives);
+                        alternatives.add(0, trade);
+                    }
+                }
+            } finally {
+                budget.restorePhase(phase);
+            }
         }
-        TurnPlan worstImmediate = replies.plans().get(0);
+        TurnPlan worstImmediate = alternatives.stream().min((a, b) -> a.score().compareTo(b.score())).orElseThrow();
         int unansweredLosses = 0;
-        for (TurnPlan reply : replies.plans()) {
+        for (TurnPlan reply : alternatives) {
             long lost = end.ally().board.stream().filter(CreatureState::summoned)
                     .filter(creature -> reply.end().ally().board.stream().noneMatch(c -> c.id() == creature.id())).count();
             long traded = end.enemy().board.stream()
@@ -135,18 +258,20 @@ public final class CombatPlanner {
             unansweredLosses = Math.max(unansweredLosses, (int) (lost - traded));
         }
         SearchLine worst = null;
-        for (int index = 0; index < replies.plans().size(); index++) {
-            TurnPlan reply = replies.plans().get(index);
+        boolean complete = deepen;
+        for (int index = 0; deepen && index < alternatives.size(); index++) {
+            TurnPlan reply = alternatives.get(index);
             SearchLine line = new SearchLine(reply.score(), reply, null);
             if (reply.end().winner() < 0) {
                 GameState nextTurn = turns.next(reply.end(), scenario.drawsForNext(reply.end()));
                 if (budget.expired() && nextTurn.winner() < 0) {
-                    continue;
+                    complete = false;
+                    break;
                 }
-                long replyPhase = budget.splitPhase(replies.plans().size() - index);
+                long replyPhase = budget.splitPhase(alternatives.size() - index);
                 TurnPlan next;
                 try {
-                    next = turnSearch.find(nextTurn, 2, 1, budget, sampled ? 32 : 60).get(0);
+                    next = turnSearch.find(nextTurn, 2, 1, budget, 60).get(0);
                 } finally {
                     budget.restorePhase(replyPhase);
                 }
@@ -156,14 +281,16 @@ public final class CombatPlanner {
                 worst = line;
             }
         }
-        int depth = MAX_DEPTH;
-        if (worst == null) {
-            depth = 2;
+        int depth = 2;
+        if (complete || worstImmediate.end().winner() >= 0) {
+            depth = MAX_DEPTH;
+        }
+        if (!complete || worst == null) {
             worst = new SearchLine(worstImmediate.score(), worstImmediate, null);
         }
         SearchLine line = new SearchLine(worst.score(), root, worst);
         return new Projection(new ScenarioResult(scenario, line), worstImmediate.score(), replies.lethal(), depth,
-                unansweredLosses);
+                unansweredLosses, cheapLoss);
     }
 
     private PlanAssessment assess(GameState position, TurnPlan plan, Projection visible, Set<Integer> waitingForPair) {
@@ -171,6 +298,9 @@ public final class CombatPlanner {
         CombatScore immediate = visible.immediate();
         boolean lethal = visible.depth() >= 2 && immediate.outcome() < 0;
         boolean earlyDecimate = usesDecimateEarly(position, plan);
+        GameState end = plan.end();
+        int faceHealth = Math.max(0, end.ally().health - threats.nextAttack(end.enemy(), end.ally()));
+        int boardPenalty = 0;
         if (lethal) {
             projected = immediate;
         } else if (projected.outcome() == 0) {
@@ -179,12 +309,14 @@ public final class CombatPlanner {
             boolean alternativeSummon = position.ally().hand.stream().filter(card ->
                     card.definition().type() == CardType.CREATURE && card.definition().cost() <= position.ally().mana)
                     .limit(2).count() == 2;
-            projected = new CombatScore(0, 0, projected.safety(),
-                    board - (alternativeSummon ? 7 * visible.unansweredLosses() + strandedMana(plan) : 0)
-                            - tacticalCost(position, plan, waitingForPair), projected.pressure());
+            boardPenalty = (alternativeSummon ? 7 * visible.unansweredLosses() + strandedMana(plan) : 0)
+                    + tacticalCost(position, plan, waitingForPair) + visible.cheapLoss();
+            int safety = Math.min(projected.safety(), faceHealth <= 6 ? -2 : faceHealth <= 9 ? -1 : 0);
+            projected = new CombatScore(0, 0, safety, board - boardPenalty, projected.pressure());
         }
         return new PlanAssessment(plan, projected, List.of(visible.result()), lethal,
-                visible.lethal() == TacticalLethal.Status.INCONCLUSIVE, earlyDecimate, immediate, visible.depth());
+                visible.lethal() == TacticalLethal.Status.INCONCLUSIVE, earlyDecimate, immediate, visible.depth(),
+                projected.board(), boardPenalty, faceHealth);
     }
 
     private int strandedMana(TurnPlan plan) {
@@ -198,26 +330,32 @@ public final class CombatPlanner {
         return Math.min(2, end.mana);
     }
 
-    private void refineWithHiddenCards(List<PlanAssessment> assessments, HiddenScenario scenario, SearchBudget budget) {
-        List<PlanAssessment> refined = new ArrayList<>(assessments.size());
-        for (int index = 0; index < assessments.size(); index++) {
+    private String refineWithHiddenCards(List<PlanAssessment> assessments, HiddenScenario scenario,
+                                       SearchBudget budget, int maxCandidates) {
+        int count = 0;
+        while (count < Math.min(maxCandidates, assessments.size())) {
+            PlanAssessment plan = assessments.get(count);
+            if (plan.score().outcome() != 0 || plan.depth() < 2) {
+                break;
+            }
+            count++;
+        }
+        if (count < 2) {
+            return "";
+        }
+        List<PlanAssessment> adjusted = new ArrayList<>(count);
+        for (int index = 0; index < count && !budget.expired(); index++) {
             PlanAssessment visible = assessments.get(index);
-            if (visible.score().outcome() != 0) {
-                refined.add(visible);
-                continue;
-            }
-            if (budget.expired()) {
-                return;
-            }
-            long phase = budget.splitPhase(assessments.size() - index);
+            long phase = budget.splitPhase(count - index);
             Projection sample;
             try {
-                sample = project(visible.plan(), scenario, budget, true);
+                Replies replies = screen(visible.plan(), scenario, budget, 40, 96);
+                if (budget.expired() && replies.search().lethal() != TacticalLethal.Status.FOUND) {
+                    break;
+                }
+                sample = project(replies, budget, visible.depth() == MAX_DEPTH, false);
             } finally {
                 budget.restorePhase(phase);
-            }
-            if (sample.depth() < MAX_DEPTH) {
-                return;
             }
             CombatScore score = visible.score();
             CombatScore seen = sample.result().line().score();
@@ -225,16 +363,22 @@ public final class CombatPlanner {
             if (seen.outcome() < 0) {
                 board -= 16;
             } else if (seen.outcome() == 0) {
-                int visibleBoard = visible.scenarios().get(0).line().score().board();
+                int visibleBoard = sample.depth() == MAX_DEPTH
+                        ? visible.scenarios().get(0).line().score().board() : visible.visibleReply().board();
                 board += Math.max(-12, Math.min(8, (seen.board() - visibleBoard) / 4));
             }
             var blended = new CombatScore(0, 0, score.safety(), board, score.pressure());
-            refined.add(new PlanAssessment(visible.plan(), blended, List.of(visible.scenarios().get(0), sample.result()),
+            adjusted.add(new PlanAssessment(visible.plan(), blended, List.of(visible.scenarios().get(0), sample.result()),
                     visible.firstReplyLethal(), visible.lethalInconclusive(), visible.earlyDecimate(),
-                    visible.visibleReply(), visible.depth()));
+                    visible.visibleReply(), visible.depth(), visible.visibleBoard(), visible.boardPenalty(), visible.faceHealth()));
         }
-        assessments.clear();
-        assessments.addAll(refined);
+        if (adjusted.size() < count) {
+            return "incomplete (" + adjusted.size() + "/" + count + ", classement visible)";
+        }
+        adjusted.sort(this::compare);
+        assessments.subList(0, count).clear();
+        assessments.addAll(0, adjusted);
+        return "comparee (" + count + "/" + count + ", classement ajuste)";
     }
 
     private int compare(PlanAssessment first, PlanAssessment second) {
@@ -242,7 +386,7 @@ public final class CombatPlanner {
         if (proven != 0) {
             return proven;
         }
-        int depth = Integer.compare(second.depth(), first.depth());
+        int depth = Boolean.compare(first.depth() < 2, second.depth() < 2);
         if (depth != 0) {
             return depth;
         }

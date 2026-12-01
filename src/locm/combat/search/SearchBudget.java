@@ -6,7 +6,16 @@ public final class SearchBudget {
     private final long deadline;
     private long phaseDeadline = Long.MAX_VALUE;
     private int nodes;
-    private int truncatedTurns;
+    public record Truncations(int localQuota, int phaseDeadline, int globalTime, int globalQuota) {
+        public int total() {
+            return localQuota + phaseDeadline + globalTime + globalQuota;
+        }
+    }
+
+    private int localTruncations;
+    private int phaseTruncations;
+    private int timeTruncations;
+    private int globalQuotaTruncations;
     private String cutoff;
 
     public SearchBudget(long start, int milliseconds) {
@@ -38,7 +47,8 @@ public final class SearchBudget {
     }
 
     public String cutoff() {
-        return expired() ? cutoff : "";
+        expired();
+        return cutoff == null ? "" : cutoff;
     }
 
     public void visit() {
@@ -49,14 +59,25 @@ public final class SearchBudget {
         return nodes;
     }
 
-    // Ce compteur distingue une recherche terminée dans le temps d'une recherche exhaustive.
-    // Un tour peut atteindre son plafond individuel même si l'arbre descend jusqu'à quatre niveaux.
-    public void recordTruncatedTurn() {
-        truncatedTurns++;
+    void recordTruncatedTurn(int localLimit) {
+        long now = System.nanoTime();
+        if (now >= deadline) {
+            timeTruncations++;
+        } else if (nodes >= 9_000) {
+            globalQuotaTruncations++;
+        } else if (now >= phaseDeadline) {
+            phaseTruncations++;
+        } else if (nodes >= localLimit) {
+            localTruncations++;
+        }
+    }
+
+    public Truncations truncations() {
+        return new Truncations(localTruncations, phaseTruncations, timeTruncations, globalQuotaTruncations);
     }
 
     public int truncatedTurns() {
-        return truncatedTurns;
+        return truncations().total();
     }
 
     public long elapsedMillis() {

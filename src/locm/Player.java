@@ -48,7 +48,9 @@ public final class Player {
             String commands = formatter.battle(decision.chosen().plan().actions());
             // Envoyer le coup avant de rédiger les diagnostics sur stderr préserve le délai de réponse.
             System.out.println(commands);
-            diagnostics.battle(turn.battle(), decision, commands);
+            System.out.flush();
+            long responseMicros = (System.nanoTime() - start) / 1_000;
+            diagnostics.battle(turn.battle(), decision, commands, responseMicros);
         }
     }
 }

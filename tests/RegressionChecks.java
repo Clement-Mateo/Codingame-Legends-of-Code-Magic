@@ -1,5 +1,6 @@
 import java.util.List;
 import locm.combat.action.Action;
+import locm.combat.action.ActionType;
 import locm.combat.evaluation.PositionEvaluator;
 import locm.combat.evaluation.ThreatEvaluator;
 import locm.combat.rules.ActionSimulator;
@@ -83,7 +84,153 @@ public final class RegressionChecks {
         replayChargePopsWard();
         finishTurnWhenSearchTimesOut();
         wardValueDependsOnTheExchange();
-        System.out.println("49 vérifications de régression réussies.");
+        distinguishSearchCutoffs();
+        rankOnlyPlansWithSharedHiddenScenario();
+        keepIdleFreeChargesForLater();
+        considerFreeChargeTrades();
+        clearGuardBeforeUsingChargeOnWard();
+        spendOneSpareChargeOnLargeWard();
+        respectProjectedDamageToHero();
+        reserveSmallAttackerAfterOpeningGuard();
+        System.out.println("57 vérifications de régression réussies.");
+    }
+
+    private static void reserveSmallAttackerAfterOpeningGuard() {
+        GameState position = state(15, 25, 0);
+        position.ally().addCreature(creature(6, 9, 1, ""));
+        position.ally().addCreature(creature(18, 2, 5, "G"));
+        position.enemy().addCreature(creature(25, 1, 2, ""));
+        position.enemy().addCreature(creature(27, 1, 6, "G"));
+        position.enemy().addCreature(creature(29, 4, 4, "B"));
+        var next = new TurnTransition();
+        var search = new TurnSearch();
+        var reply = search.cheapKnockout(next.next(position, List.of()), new SearchBudget(System.nanoTime(), 500));
+        check(reply != null && reply.actions().containsAll(List.of(
+                        Action.attack(27, 18), Action.attack(29, 18), Action.attack(25, 6))),
+                "ouvrir le garde avec 27 et 29 pour garder 25 disponible contre la 9/1");
+        var decision = new CombatPlanner().choose(position, new DraftState(),
+                new SearchBudget(System.nanoTime(), 1_000));
+        var keep = decision.comparisons().stream().filter(plan -> plan.plan().actions().isEmpty())
+                .findFirst().orElseThrow();
+        check(keep.boardPenalty() >= 8, "valoriser la perte de la 9/1 dans le classement");
+        position.ally().updateCreature(creature(18, 2, 6, "G"));
+        reply = search.cheapKnockout(next.next(position, List.of()), new SearchBudget(System.nanoTime(), 500));
+        check(reply == null, "la 9/1 est protegee quand le petit attaquant doit aussi frapper le garde");
+    }
+
+    private static void respectProjectedDamageToHero() {
+        GameState position = state(18, 25, 8);
+        position.ally().addCreature(creature(6, 9, 1, ""));
+        position.enemy().addCreature(creature(19, 4, 3, ""));
+        position.enemy().addCreature(creature(21, 5, 5, ""));
+        position.enemy().addCreature(creature(23, 3, 4, "G"));
+        position.ally().hand.add(new CardInstance(24, card(79, CardType.CREATURE, 8, 8, 8, "B")));
+        var decision = new CombatPlanner().choose(position, new DraftState(),
+                new SearchBudget(System.nanoTime(), 1_000));
+        var untraded = decision.comparisons().stream()
+                .filter(plan -> plan.plan().actions().equals(List.of(Action.summon(24)))).findFirst().orElseThrow();
+        check(untraded.faceHealth() == 6 && decision.chosen().faceHealth() == 9
+                        && decision.chosen().plan().actions().contains(Action.attack(6, 23)),
+                "preferer nettoyer le garde pour passer de 6 a 9 PV sous pression");
+    }
+
+    private static void spendOneSpareChargeOnLargeWard() {
+        GameState position = state(18, 26, 7);
+        position.ally().addCreature(creature(8, 4, 1, "B"));
+        position.enemy().addCreature(creature(5, 4, 3, "G"));
+        position.enemy().addCreature(creature(21, 5, 5, "W"));
+        position.ally().hand.add(new CardInstance(6, card(14, CardType.CREATURE, 4, 9, 1, "")));
+        position.ally().hand.add(new CardInstance(14, card(99, CardType.CREATURE, 3, 2, 5, "G")));
+        var charge = card(83, CardType.CREATURE, 0, 1, 1, "C");
+        position.ally().hand.add(new CardInstance(20, charge));
+        var chosen = new CombatPlanner().choose(position, new DraftState(),
+                new SearchBudget(System.nanoTime(), 1_000)).chosen().plan();
+        int clear = chosen.actions().indexOf(Action.attack(8, 5));
+        check(clear >= 0 && chosen.actions().subList(clear + 1, chosen.actions().size()).stream()
+                        .anyMatch(action -> action.type() == ActionType.ATTACK && action.target() == 21),
+                "le coup choisi retire Ward apres avoir elimine le garde : " + chosen.actions());
+    }
+
+    private static void clearGuardBeforeUsingChargeOnWard() {
+        GameState position = state(16, 29, 7);
+        position.ally().addCreature(creature(22, 4, 4, "B"));
+        position.enemy().addCreature(creature(5, 4, 3, "G"));
+        position.enemy().addCreature(creature(15, 2, 2, ""));
+        position.enemy().addCreature(creature(21, 5, 5, "W"));
+        position.ally().hand.add(new CardInstance(6, card(14, CardType.CREATURE, 4, 9, 1, "")));
+        position.ally().hand.add(new CardInstance(18, card(99, CardType.CREATURE, 3, 2, 5, "G")));
+        position.ally().hand.add(new CardInstance(26, card(83, CardType.CREATURE, 0, 1, 1, "C")));
+        var decision = new CombatPlanner().choose(position, new DraftState(),
+                new SearchBudget(System.nanoTime(), 1_000));
+        check(decision.comparisons().stream().anyMatch(plan -> {
+            var actions = plan.plan().actions();
+            int guard = actions.indexOf(Action.attack(22, 5));
+            return guard >= 0 && actions.indexOf(Action.attack(26, 21)) > guard && plan.depth() == 3;
+        }), "projeter la riposte apres avoir detruit le garde puis retire le Ward avec une charge");
+    }
+
+    private static void considerFreeChargeTrades() {
+        GameState position = state(15, 30, 0);
+        position.enemy().addCreature(creature(31, 7, 5, "W"));
+        position.enemy().addCreature(creature(33, 3, 2, ""));
+        var charge = card(83, CardType.CREATURE, 0, 1, 1, "C");
+        position.ally().hand.add(new CardInstance(26, charge));
+        position.ally().hand.add(new CardInstance(28, charge));
+        var decision = new CombatPlanner().choose(position, new DraftState(),
+                new SearchBudget(System.nanoTime(), 1_000));
+        check(decision.comparisons().stream().anyMatch(plan -> plan.plan().actions().stream()
+                        .anyMatch(action -> action.type() == ActionType.ATTACK && action.target() == 31)),
+                "considerer une charge qui retire Ward");
+        check(decision.comparisons().stream().anyMatch(plan -> plan.plan().actions()
+                        .containsAll(List.of(Action.attack(26, 33), Action.attack(28, 33)))),
+                "considerer deux charges qui terminent la 3/2");
+    }
+
+    private static void keepIdleFreeChargesForLater() {
+        GameState position = state(30, 30, 0);
+        position.enemy().addCreature(creature(20, 2, 4, "G"));
+        var charge = card(83, CardType.CREATURE, 0, 1, 1, "C");
+        for (int id = 1; id <= 5; id++) {
+            position.ally().hand.add(new CardInstance(id, charge));
+        }
+        var planner = new CombatPlanner();
+        var plan = planner.choose(position, new DraftState(), new SearchBudget(System.nanoTime(), 0)).chosen().plan();
+        check(plan.actions().isEmpty(), "garder une charge gratuite inutilisee en main");
+        position.ally().hand.add(new CardInstance(6, charge));
+        plan = planner.choose(position, new DraftState(), new SearchBudget(System.nanoTime(), 0)).chosen().plan();
+        check(plan.actions().size() == 1 && plan.end().ally().hand.size() == 5, "liberer une seule place en main");
+    }
+
+    private static void rankOnlyPlansWithSharedHiddenScenario() {
+        GameState position = state(30, 30, 2);
+        position.ally().addCreature(creature(4, 3, 2, ""));
+        position.enemy().addCreature(creature(3, 1, 2, "G"));
+        position.enemy().addCreature(creature(9, 1, 1, "GW"));
+        position.enemy().addCreature(creature(11, 1, 3, "G"));
+        position.enemy().hiddenHand = 1;
+        var draft = new DraftState();
+        var summon = card(26, CardType.CREATURE, 2, 2, 2, "");
+        draft.record(List.of(summon), summon);
+        var decision = new CombatPlanner().choose(position, draft, new SearchBudget(System.nanoTime(), 1_000));
+        var plans = decision.comparisons();
+        check(plans.size() > 3 && decision.hiddenComparison().startsWith("comparee (3/3"),
+                "trois candidats compares et une alternative hors selection");
+        check(plans.subList(0, 3).stream().allMatch(plan -> plan.scenarios().size() == 2)
+                        && plans.subList(3, plans.size()).stream().noneMatch(plan -> plan.scenarios().size() > 1),
+                "le classement ajuste reste reserve aux candidats evalues ensemble");
+    }
+
+    private static void distinguishSearchCutoffs() {
+        GameState position = state(30, 30, 0);
+        position.ally().addCreature(creature(10, 2, 2, ""));
+        TurnSearch search = new TurnSearch();
+        SearchBudget local = new SearchBudget(System.nanoTime(), 500);
+        search.find(position, 2, 1, local, 0);
+        check(local.truncations().localQuota() == 1 && local.cutoff().isEmpty(), "quota local");
+
+        SearchBudget expired = new SearchBudget(System.nanoTime(), 0);
+        search.find(position, 2, 1, expired, 10);
+        check(expired.truncations().globalTime() == 1 && expired.truncatedTurns() == 1, "chrono global");
     }
 
     private static void draftIndex() {

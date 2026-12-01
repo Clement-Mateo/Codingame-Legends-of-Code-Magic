@@ -12,11 +12,14 @@ import locm.combat.rules.ActionSimulator;
 import locm.combat.rules.LegalActionGenerator;
 import locm.model.Ability;
 import locm.model.CreatureState;
+import locm.model.CardDefinition;
+import locm.model.CardType;
+import locm.model.PlayerState;
 import locm.model.GameState;
 
 /** Explore l'ordre des actions par recherche en faisceau : à chaque étape on garde les meilleures positions. */
 public final class TurnSearch {
-    record Result(List<TurnPlan> plans, TacticalLethal.Status lethal) {}
+    record Result(List<TurnPlan> plans, TacticalLethal.Status lethal, boolean truncated) {}
     private final LegalActionGenerator legal = new LegalActionGenerator();
     private final ActionSimulator simulator = new ActionSimulator();
     private final PositionEvaluator evaluator = new PositionEvaluator();
@@ -40,6 +43,225 @@ public final class TurnSearch {
             }
         }
         return best == null ? pass : best;
+    }
+
+    TurnPlan keepIdleChargesInHand(GameState start, TurnPlan plan) {
+        int handSize = plan.end().ally().handSize();
+        if (handSize >= 5) {
+            return plan;
+        }
+        Set<Integer> kept = new HashSet<>();
+        for (Action summon : plan.actions()) {
+            if (summon.type() != ActionType.SUMMON) {
+                continue;
+            }
+            var card = start.ally().card(summon.source()).definition();
+            if (!freeCharge(card)) {
+                continue;
+            }
+            int id = summon.source();
+            if (plan.actions().stream().anyMatch(action -> action.type() == ActionType.ATTACK
+                    && action.source() == id)) {
+                continue;
+            }
+            kept.add(id);
+            handSize++;
+            for (Action action : plan.actions()) {
+                if (action.type() == ActionType.USE && action.target() == id) {
+                    handSize++;
+                }
+            }
+            if (handSize >= 5) {
+                break;
+            }
+        }
+        if (kept.isEmpty()) {
+            return plan;
+        }
+        List<Action> actions = new ArrayList<>();
+        GameState end = start;
+        for (Action action : plan.actions()) {
+            if ((action.type() == ActionType.SUMMON && kept.contains(action.source()))
+                    || (action.type() == ActionType.USE && kept.contains(action.target()))) {
+                continue;
+            }
+            actions.add(action);
+            end = simulator.apply(end, action);
+            if (end.winner() >= 0) {
+                break;
+            }
+        }
+        return new TurnPlan(end, List.copyOf(actions), evaluator.evaluate(end), plan.family());
+    }
+
+    private boolean freeCharge(CardDefinition card) {
+        return card.type() == CardType.CREATURE && card.cost() == 0 && card.attack() == 1 && card.defense() == 1
+                && card.has(Ability.CHARGE) && card.selfHealth() == 0 && card.enemyHealth() == 0 && card.draw() == 0;
+    }
+
+    TurnPlan stripLargeWard(GameState start, TurnPlan plan) {
+        GameState end = plan.end();
+        if (end.winner() >= 0 || end.defender().board.stream().noneMatch(target -> target.attack() >= 5 && target.has(Ability.WARD))) {
+            return plan;
+        }
+        CreatureState target = null;
+        boolean guarded = end.defender().hasGuard();
+        for (CreatureState enemy : end.defender().board) {
+            if (enemy.attack() >= 5 && enemy.has(Ability.WARD) && !enemy.has(Ability.DRAIN)
+                    && (!guarded || enemy.has(Ability.GUARD))
+                    && (target == null || enemy.attack() > target.attack())) {
+                target = enemy;
+            }
+        }
+        if (target == null) {
+            return plan;
+        }
+        List<Action> actions = new ArrayList<>(plan.actions());
+        var spare = end.actor().hand.stream().filter(card -> freeCharge(card.definition())).findFirst();
+        if (spare.isPresent() && end.actor().board.size() < PlayerState.BOARD_LIMIT) {
+            int id = spare.get().id();
+            Action summon = Action.summon(id);
+            Action attack = Action.attack(id, target.id());
+            actions.add(summon);
+            actions.add(attack);
+            end = simulator.apply(simulator.apply(end, summon), attack);
+        } else {
+            if (actions.isEmpty()) {
+                return plan;
+            }
+            int index = actions.size() - 1;
+            Action last = actions.get(index);
+            if (last.type() != ActionType.ATTACK || last.target() != Action.HERO
+                    || start.actor().hand.stream().noneMatch(card -> card.id() == last.source()
+                            && freeCharge(card.definition()))) {
+                return plan;
+            }
+            Action hit = Action.attack(last.source(), target.id());
+            end = start;
+            for (Action played : actions.subList(0, index)) {
+                end = simulator.apply(end, played);
+            }
+            if (!legal.generate(end).contains(hit)) {
+                return plan;
+            }
+            actions.set(index, hit);
+            end = simulator.apply(end, hit);
+        }
+        return new TurnPlan(end, List.copyOf(actions), evaluator.evaluate(end), plan.family());
+    }
+
+    List<TurnPlan> freeChargeTrades(List<TurnPlan> plans, SearchBudget budget) {
+        TurnPlan ward = null;
+        TurnPlan removal = null;
+        for (TurnPlan plan : plans) {
+            GameState start = plan.end();
+            if (start.winner() >= 0 || start.actor().board.size() >= PlayerState.BOARD_LIMIT || budget.expired()) {
+                continue;
+            }
+            var charges = start.actor().hand.stream().filter(card -> freeCharge(card.definition())).limit(2).toList();
+            if (charges.isEmpty()) {
+                continue;
+            }
+            boolean guarded = start.defender().hasGuard();
+            for (CreatureState target : start.defender().board) {
+                boolean shielded = target.has(Ability.WARD);
+                if ((guarded && !target.has(Ability.GUARD)) || (!shielded && target.defense() > charges.size())) {
+                    continue;
+                }
+                GameState end = start;
+                List<Action> actions = new ArrayList<>(plan.actions());
+                for (var charge : charges) {
+                    if (budget.expired() || end.actor().board.size() >= PlayerState.BOARD_LIMIT) {
+                        break;
+                    }
+                    Action summon = Action.summon(charge.id());
+                    Action attack = Action.attack(charge.id(), target.id());
+                    actions.add(summon);
+                    actions.add(attack);
+                    end = simulator.apply(simulator.apply(end, summon), attack);
+                    budget.visit();
+                    budget.visit();
+                    boolean killed = end.defender().board.stream().noneMatch(creature -> creature.id() == target.id());
+                    if (killed || shielded) {
+                        var score = evaluator.evaluate(end);
+                        TurnPlan candidate = new TurnPlan(end, List.copyOf(actions), score, PlanFamily.REMOVAL);
+                        if (killed && (removal == null || score.compareTo(removal.score()) > 0)) {
+                            removal = candidate;
+                        } else if (shielded && (ward == null || score.compareTo(ward.score()) > 0)) {
+                            ward = candidate;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        List<TurnPlan> trades = new ArrayList<>(2);
+        if (removal != null) {
+            trades.add(removal);
+        }
+        if (ward != null) {
+            trades.add(ward);
+        }
+        return trades;
+    }
+
+    public TurnPlan cheapKnockout(GameState start, SearchBudget budget) {
+        int limit = budget.nodes() + 40;
+        TurnPlan best = null;
+        for (CreatureState target : start.defender().board) {
+            if (target.has(Ability.WARD)) {
+                continue;
+            }
+            for (CreatureState attacker : start.actor().board) {
+                if (budget.expired() || budget.nodes() >= limit) {
+                    return best;
+                }
+                if (!attacker.ready() || attacker.attack() <= 0 || attacker.attack() >= target.attack()
+                        || (attacker.attack() < target.defense() && !attacker.has(Ability.LETHAL))) {
+                    continue;
+                }
+                Action hit = Action.attack(attacker.id(), target.id());
+                TurnPlan candidate = openCheapHit(start, hit, target.has(Ability.GUARD), new ArrayList<>(),
+                        new HashSet<>(), budget, limit);
+                if (candidate != null && (best == null || candidate.score().compareTo(best.score()) < 0)) {
+                    best = candidate;
+                }
+            }
+        }
+        return best;
+    }
+
+    private TurnPlan openCheapHit(GameState state, Action hit, boolean targetGuards, List<Action> path,
+                                 Set<PositionKey> seen, SearchBudget budget, int limit) {
+        if (budget.expired() || budget.nodes() >= limit || state.winner() >= 0
+                || !seen.add(PositionKey.of(state))) {
+            return null;
+        }
+        if (!state.defender().hasGuard() || targetGuards) {
+            budget.visit();
+            List<Action> actions = new ArrayList<>(path);
+            actions.add(hit);
+            GameState end = simulator.apply(state, hit);
+            return finishFreeAttacks(new TurnPlan(end, List.copyOf(actions), evaluator.evaluate(end), PlanFamily.REMOVAL));
+        }
+        TurnPlan best = null;
+        for (Action attack : legal.generate(state)) {
+            if (budget.expired() || budget.nodes() >= limit) {
+                break;
+            }
+            if (attack.type() != ActionType.ATTACK || attack.source() == hit.source()
+                    || state.actor().creature(attack.source()).attack() <= 0) {
+                continue;
+            }
+            budget.visit();
+            path.add(attack);
+            TurnPlan candidate = openCheapHit(simulator.apply(state, attack), hit, false, path, seen, budget, limit);
+            path.remove(path.size() - 1);
+            if (candidate != null && (best == null || candidate.score().compareTo(best.score()) < 0)) {
+                best = candidate;
+            }
+        }
+        return best;
     }
 
     TurnPlan finishFreeAttacks(TurnPlan plan) {
@@ -227,16 +449,21 @@ public final class TurnSearch {
     }
 
     Result search(GameState start, int width, int maxPlans, SearchBudget budget, int allowance, boolean diversify) {
+        return search(start, width, maxPlans, budget, allowance, diversify, diversify ? 160 : 64);
+    }
+
+    Result search(GameState start, int width, int maxPlans, SearchBudget budget, int allowance,
+                  boolean diversify, int lethalAllowance) {
         TurnPlan stop = pass(start);
         List<TurnPlan> best = new ArrayList<>();
         best.add(stop);
         TurnPlan direct = directWin(start);
         if (direct != null) {
-            return new Result(List.of(direct), TacticalLethal.Status.FOUND);
+            return new Result(List.of(direct), TacticalLethal.Status.FOUND, false);
         }
-        TacticalLethal.Result lethal = tactical.find(start, budget, diversify ? 160 : 64);
+        TacticalLethal.Result lethal = tactical.find(start, budget, lethalAllowance);
         if (lethal.plan() != null) {
-            return new Result(List.of(lethal.plan()), lethal.status());
+            return new Result(List.of(lethal.plan()), lethal.status(), false);
         }
         // Le tour réel conserve des plans de différents styles. Les ripostes simulées utilisent
         // un classement plus étroit pour laisser du temps aux autres branches.
@@ -260,8 +487,8 @@ public final class TurnSearch {
             for (TurnPlan candidate : frontier) {
                 for (Action action : legal.generate(candidate.end())) {
                     if (budget.expired() || budget.nodes() >= endOfAllowance) {
-                        budget.recordTruncatedTurn();
-                        return new Result(pool == null ? best : pool.select(best, maxPlans), lethal.status());
+                        budget.recordTruncatedTurn(endOfAllowance);
+                        return new Result(pool == null ? best : pool.select(best, maxPlans), lethal.status(), true);
                     }
                     // Une attaque à zéro ne change ni le défenseur, ni le héros. L'unique exception
                     // utile est de sacrifier l'attaquant contre une créature pour libérer une place.
@@ -288,7 +515,7 @@ public final class TurnSearch {
                     if (after.winner() == start.active()) {
                         // Fin de partie vérifiée ce tour avec les cartes et actions du scénario.
                         return new Result(List.of(new TurnPlan(after, plan.actions(), score, PlanFamily.LETHAL)),
-                                TacticalLethal.Status.FOUND);
+                                TacticalLethal.Status.FOUND, false);
                     }
                     if (pool != null) {
                         pool.offer(plan);
@@ -308,7 +535,7 @@ public final class TurnSearch {
             }
             frontier = prefixes == null ? next : prefixes.extend(next, width, tradePrefix);
         }
-        return new Result(pool == null ? best : pool.select(best, maxPlans), lethal.status());
+        return new Result(pool == null ? best : pool.select(best, maxPlans), lethal.status(), false);
     }
 
     // Le premier sacrifice coûte du plateau avant que le second retire la cible.
